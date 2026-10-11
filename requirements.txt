@@ -1,0 +1,6 @@
+# Scene detection, video decoding, local speech recognition, and bundled FFmpeg.
+scenedetect==0.7.1
+opencv-python==4.13.0.92
+av==16.1.0
+faster-whisper==1.2.1
+imageio-ffmpeg==0.6.0

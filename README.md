@@ -6,7 +6,7 @@ This research project is being developed as a diploma thesis. Users will be able
 
 ## Project status
 
-Architecture and development planning. The components and workflows below describe the intended implementation; they are not implemented features yet.
+The local preprocessing pipeline is implemented: video registration, hard-cut scene detection, representative frame extraction, audio extraction, local speech transcription, and matching speech to scenes. The frontend, database, visual AI analysis, retrieval, and MCP integration below remain planned.
 
 ## GitHub repository description
 
@@ -268,4 +268,142 @@ Later extensions may include non-speech audio analysis, direct image embeddings,
 
 ## Running the project
 
-Setup and execution instructions will be added when the initial implementation is available.
+### Preprocessing setup
+
+Use Python 3.11 or 3.12. From the repository root on Windows:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+If `python` is unavailable, install Python first and reopen your terminal. If you created the environment using another Python executable, the commands below still use the project's `.venv` directly; activation is optional.
+
+No OpenAI API key is needed for preprocessing. Speech recognition runs locally using [Faster-Whisper](https://github.com/SYSTRAN/faster-whisper). Its first run downloads the selected model from Hugging Face; subsequent runs use the model cache. Scene detection uses [PySceneDetect](https://www.scenedetect.com/docs/latest/api.html). Audio extraction uses installed FFmpeg when available, with an executable supplied by `imageio-ffmpeg` as a fallback.
+
+### Run on a local video
+
+```powershell
+.\.venv\Scripts\python.exe -m preprocessing.process_video "D:\Videos\example.mp4"
+```
+
+This command copies the video into local storage. It is the registration step that the future upload API will reuse; there is no web upload endpoint yet.
+
+The default transcription settings are the multilingual `small` model, CPU execution, INT8 computation, and automatic language detection. For a quicker first check, use `--model tiny`. English-only models such as `tiny.en` are optional; use multilingual models for Macedonian, Albanian, or other languages.
+
+```powershell
+# A faster initial check with explicit English recognition.
+.\.venv\Scripts\python.exe -m preprocessing.process_video "D:\Videos\example.mp4" --model tiny.en --language en
+
+# Include debug details and error tracebacks.
+.\.venv\Scripts\python.exe -m preprocessing.process_video "D:\Videos\example.mp4" --debug
+
+# Inspect scenes and frames without downloading a speech model.
+.\.venv\Scripts\python.exe -m preprocessing.process_video "D:\Videos\example.mp4" --skip-transcription
+
+# Optional GPU execution, after installing the required CUDA/cuDNN libraries.
+.\.venv\Scripts\python.exe -m preprocessing.process_video "D:\Videos\example.mp4" --device cuda
+```
+
+GPU execution uses INT8, including support for older NVIDIA cards that do not support efficient FP16 inference. Your GTX 1050 Ti has 4 GB VRAM; start with `tiny`, `base`, or `small` and compare measured performance against CPU mode. An NVIDIA driver alone does not provide all required inference libraries. Follow [Faster-Whisper's GPU setup instructions](https://github.com/SYSTRAN/faster-whisper#gpu).
+
+### Simple code structure
+
+```text
+preprocessing/
+    __init__.py
+    process_video.py          # CLI, pipeline stages, logging, and resume logic
+    video.py                  # Metadata and audio extraction
+    scenes.py                 # Cut detection and representative JPEGs
+    transcription.py          # Local speech recognition and scene matching
+    storage.py                # Source registration and JSON persistence
+    test_preprocessing.py     # All automated preprocessing tests
+requirements.txt
+```
+
+The functions can also be imported from a notebook or a future backend worker:
+
+```python
+from pathlib import Path
+from preprocessing.process_video import process_video
+
+output_folder = process_video(Path("example.mp4"), model_name="small")
+```
+
+### Where the results are saved
+
+The default output root is the repository's `data/` folder, regardless of the current working directory. Each video has a SHA-256 content ID, so different videos with identical filenames do not collide and renamed copies can reuse results.
+
+```text
+data/<video_id>/
+    source.mp4               # Original copy; other formats retain their extension
+    manifest.json            # Metadata, settings, stage status, errors, and timings
+    audio.wav                # Mono 16 kHz audio; absent for videos without audio
+    transcript.json          # Full timestamped transcript, language, and status
+    scenes.json              # Scene boundaries, frame references, and matched speech
+    frames/
+        scene_0001.jpg
+        scene_0002.jpg
+    processing.log           # Appended diagnostic log for processing attempts
+```
+
+Image paths inside `scenes.json` are relative to the video's output folder. Images are actual JPEG files, not embedded inside JSON. All timestamps use seconds relative to the beginning of the video timeline. `audio.wav` preserves delayed audio through leading silence.
+
+Each scene currently has one midpoint frame. Speech crossing a scene boundary is referenced by both overlapping scenes; speech that only touches a boundary is not duplicated. Matching uses whole transcript segments, not word-level clipping. Silent scenes have an empty transcript.
+
+Example scene record:
+
+```json
+{
+  "scene_id": "scene_0001",
+  "start_time": 0.0,
+  "end_time": 8.4,
+  "start_frame": 0,
+  "end_frame": 210,
+  "frames": [
+    {
+      "timestamp": 4.16,
+      "frame_number": 104,
+      "path": "frames/scene_0001.jpg"
+    }
+  ],
+  "transcript_segment_ids": ["transcript_0001"],
+  "transcript_text": "Welcome. Today we will explore the city."
+}
+```
+
+### Progress, debugging, and reruns
+
+The console reports registration, metadata inspection, scene/frame processing, audio extraction, transcription, and scene matching. Scene detection has a progress bar, frame extraction reports each saved image, and transcription reports the audio timestamp reached. `--debug` adds transcript text and diagnostic details. `processing.log` records pipeline events after source registration, including failures.
+
+Run the same command to resume: completed stages are reused when their settings match and output files exist and are nonempty. Unreadable JSON results are rebuilt. Changing scene settings rebuilds scenes/frames; changing transcription settings reruns speech recognition. `--force` rebuilds every processing stage. Run only one process per video output folder at a time.
+
+Videos without audio finish successfully with transcription marked as skipped. `--skip-transcription` marks a video with audio as partially processed; a later normal run completes transcription. Explicitly skipping transcription replaces the stored transcript with a skipped result, so use this flag for initial scene-only exploration.
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `--output-dir` | Repository `data/` | Change the output root |
+| `--threshold` | `27.0` | Scene-cut sensitivity; lower values detect more changes |
+| `--min-scene-seconds` | `0.6` | Minimum spacing between detected cuts |
+| `--model` | `small` | Whisper model name or local model directory |
+| `--device` | `cpu` | Select `cpu` or `cuda` |
+| `--language` | Automatic | Set a language code such as `en` or `mk` |
+| `--skip-transcription` | Off | Process scenes and audio only |
+| `--force` | Off | Rebuild processing outputs |
+| `--debug` | Off | More detailed logs and tracebacks |
+
+### Run the tests
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest preprocessing.test_preprocessing -v
+```
+
+All 28 tests live in one file. They cover JSON persistence, source registration, transcript boundary matching, pipeline outputs/logging, configuration changes, recovery, reruns, and invalid inputs. Media integration tests generate small videos and check real hard-cut detection, JPEG contents, no-cut/no-audio handling, delayed-audio alignment, and extracted WAV format. Speech recognition is mocked in automated tests so they do not download models or depend on GPU hardware; the Windows-specific GPU-library test is skipped on other operating systems.
+
+### Current preprocessing limits
+
+- Content-based scene detection identifies visual cuts, not narrative scenes or AI-understood events. Gradual fades and camera motion can need another detector or tuned thresholds.
+- One representative frame can miss short actions within a scene.
+- Frame-based timestamps assume constant frame rate. Variable-frame-rate footage can drift relative to audio; convert it to constant frame rate before using this baseline for precise timestamp evaluation.
+- Speech recognition quality depends on language, audio quality, and model size. Check representative transcripts manually for the thesis evaluation.
+- The output is local files and JSON. Database ingestion, browser uploads, visual AI descriptions, and retrieval will be added in later phases.
