@@ -5,15 +5,22 @@ with deterministic results, so the suite never downloads a model or uses a GPU.
 """
 
 import json
+import hashlib
+import io
 import os
 import subprocess
 import tempfile
 import unittest
 import wave
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+import cv2
+import numpy as np
+
 from .process_video import process_video
+from .faces import FaceSettings, analyze_faces, download_models, match_character, normalize_embedding, process_faces, reconcile_faces
 from .scenes import detect_scenes, extract_scene_frames
 from .storage import file_hash, load_json, register_video, save_json
 from .transcription import match_transcript_to_scenes, transcribe_audio
@@ -227,6 +234,7 @@ class PipelineTests(unittest.TestCase):
                 "start_frame": 0, "end_frame": 250, "frames": [],
             }]},
             "extract_scene_frames": {"side_effect": self.fake_frames},
+            "process_faces": {"side_effect": self.fake_faces},
             "extract_audio": {"side_effect": lambda source, path, start: path.write_bytes(b"audio")},
             "transcribe_audio": {"side_effect": lambda *args: json.loads(json.dumps(self.transcript))},
         }
@@ -235,6 +243,13 @@ class PipelineTests(unittest.TestCase):
             patcher = patch("preprocessing.process_video." + name, **options)
             self.mocks[name] = patcher.start()
             self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def fake_faces(scenes, folder, **options):
+        result = {"status": "completed", "characters": [], "frames": [
+            {"path": frame["path"], "faces": []} for scene in scenes for frame in scene["frames"]]}
+        save_json(folder / "characters.json", result)
+        return result
 
     @staticmethod
     def fake_frames(source, scenes, folder):
@@ -253,8 +268,30 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(load_json(folder / "manifest.json")["status"], "completed")
         self.assertEqual(load_json(folder / "scenes.json")["scenes"][0]["transcript_text"], "Hello")
         self.assertTrue((folder / "processing.log").is_file())
-        for step in range(1, 7):
-            self.assertTrue(any(f"[{step}/6]" in line for line in captured.output))
+        for step in range(1, 8):
+            self.assertTrue(any(f"[{step}/7]" in line for line in captured.output))
+        self.assertEqual(load_json(folder / "manifest.json")["stages"]["faces"]["status"], "completed")
+        self.assertEqual(load_json(folder / "scenes.json")["scenes"][0]["frames"][0]["faces"], [])
+
+    def test_skip_faces_clears_previous_frame_mappings(self):
+        folder = self.run_pipeline()
+        document = load_json(folder / "scenes.json")
+        document["scenes"][0]["frames"][0]["faces"] = [{"character_id": "character_001"}]
+        save_json(folder / "scenes.json", document)
+        self.run_pipeline(skip_faces=True)
+        self.mocks["process_faces"].assert_called_once()
+        self.assertEqual(load_json(folder / "scenes.json")["scenes"][0]["frames"][0]["faces"], [])
+        self.assertEqual(load_json(folder / "manifest.json")["stages"]["faces"]["status"], "skipped")
+
+    def test_pipeline_lock_prevents_concurrent_output_writes(self):
+        from filelock import FileLock, Timeout
+
+        folder = self.output / file_hash(self.source)
+        folder.mkdir(parents=True)
+        with FileLock(folder / ".preprocessing.lock"):
+            with self.assertRaises(Timeout):
+                self.run_pipeline()
+        self.mocks["detect_scenes"].assert_not_called()
 
     def test_rerun_reuses_completed_expensive_stages(self):
         self.run_pipeline()
@@ -367,6 +404,222 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
 
+class FaceTests(unittest.TestCase):
+    """Exercise matching and persistence without downloading or running models."""
+
+    def setUp(self):
+        from unittest.mock import MagicMock
+
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.folder = Path(self.temporary.name)
+        self.settings = FaceSettings()
+        # A deterministic textured image passes the sharpness gate.
+        rng = np.random.default_rng(10)
+        self.image = rng.integers(0, 256, (112, 112, 3), dtype=np.uint8)
+        self.models = MagicMock()
+        face = np.array([10, 10, 80, 80, 30, 30, 60, 30, 45, 45, 30, 60, 60, 60, .99], dtype=np.float32)
+        self.models.detect.return_value = [face]
+        self.models.align.return_value = self.image
+        self.models.embed.return_value = np.array([1., 0., 0.], dtype=np.float32)
+        self.characters = []
+
+    def scenes(self):
+        result = []
+        for index in range(3):
+            path = self.folder / f"frame_{index}.jpg"
+            success, encoded = cv2.imencode(".jpg", self.image)
+            self.assertTrue(success)
+            encoded.tofile(str(path))
+            result.append({"scene_id": f"scene_{index}", "frames": [{"path": path.name}]})
+        return result
+
+    def test_repeated_clear_face_reuses_one_character_and_one_crop(self):
+        first = analyze_faces(self.image, self.models, self.characters, self.folder, self.settings)
+        second = analyze_faces(self.image, self.models, self.characters, self.folder, self.settings)
+        self.assertEqual(len(self.characters), 1)
+        self.assertEqual(len(list((self.folder / "faces").glob("*.jpg"))), 1)
+        self.assertEqual(first[0]["character_id"], second[0]["character_id"])
+        self.assertEqual(second[0]["match_status"], "matched")
+        self.assertEqual(first[0]["bbox"], [10, 10, 80, 80])
+
+    def test_blurry_and_small_faces_never_enter_bank(self):
+        self.models.align.return_value = np.zeros_like(self.image)
+        blurry = analyze_faces(self.image, self.models, self.characters, self.folder, self.settings)
+        self.assertEqual(blurry[0]["quality_reason"], "blurry")
+        self.models.detect.return_value[0][2:4] = 20
+        small = analyze_faces(self.image, self.models, self.characters, self.folder, self.settings)
+        self.assertEqual(small[0]["quality_reason"], "too_small")
+        self.models.embed.assert_not_called()
+        self.assertEqual(self.characters, [])
+        self.assertFalse((self.folder / "faces").exists())
+
+    def test_new_matched_uncertain_and_competing_matches(self):
+        bank = [{"character_id": "character_001", "embedding": [1., 0., 0.]}]
+        self.assertEqual(match_character([0., 1., 0.], bank, self.settings)[1], "new")
+        self.assertEqual(match_character([.8, .6, 0.], bank, self.settings)[:2], ("character_001", "matched"))
+        self.assertEqual(match_character([.325, .946, 0.], bank, self.settings)[:2], (None, "uncertain"))
+        bank.append({"character_id": "character_002", "embedding": [.99, .1, 0.]})
+        self.assertEqual(match_character([1., 0., 0.], bank, self.settings)[:2], (None, "uncertain"))
+
+    def test_lower_threshold_accepts_clear_matches_but_rejects_competitors(self):
+        bank = [{"character_id": "character_001", "embedding": [1., 0., 0.]}]
+        query = [.37, .929, 0.]
+        self.assertEqual(match_character(query, bank, FaceSettings(match_similarity=.40))[:2],
+                         (None, "uncertain"))
+        self.assertEqual(match_character(query, bank, self.settings)[:2],
+                         ("character_001", "matched"))
+        # Passing the lower threshold still requires a clear lead over other IDs.
+        bank.append({"character_id": "character_002", "embedding": [.99, 0., .141]})
+        self.assertEqual(match_character(query, bank, self.settings)[:2], (None, "uncertain"))
+
+    def test_two_detections_in_one_frame_cannot_silently_share_character(self):
+        self.models.detect.return_value *= 2
+        result = analyze_faces(self.image, self.models, self.characters, self.folder, self.settings)
+        self.assertEqual(result[0]["character_id"], "character_001")
+        self.assertIsNone(result[1]["character_id"])
+        self.assertEqual(result[1]["match_status"], "uncertain")
+        self.assertEqual(len(self.characters), 1)
+
+    def test_interrupted_run_resumes_ids_and_completed_run_skips_models(self):
+        scenes = self.scenes()
+        self.models.embed.side_effect = [np.array([1., 0., 0.]), RuntimeError("interrupted")]
+        with patch("preprocessing.faces.FaceModels", return_value=self.models):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                process_faces(scenes, self.folder)
+        state = load_json(self.folder / "characters.json")
+        self.assertEqual((len(state["frames"]), len(state["characters"])), (1, 1))
+        self.models.embed.side_effect = None
+        with patch("preprocessing.faces.FaceModels", return_value=self.models):
+            result = process_faces(scenes, self.folder)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(len(result["characters"]), 1)
+        self.assertEqual([frame["faces"][0]["character_id"] for frame in result["frames"]], ["character_001"] * 3)
+        with patch("preprocessing.faces.FaceModels") as constructor:
+            self.assertEqual(process_faces(scenes, self.folder), result)
+        constructor.assert_not_called()
+
+    def test_changed_frame_invalidates_face_cache(self):
+        scenes = self.scenes()
+        with patch("preprocessing.faces.FaceModels", return_value=self.models):
+            first = process_faces(scenes, self.folder)
+            success, encoded = cv2.imencode(".jpg", np.zeros_like(self.image))
+            encoded.tofile(str(self.folder / "frame_1.jpg"))
+            second = process_faces(scenes, self.folder)
+        self.assertNotEqual(first["signature"], second["signature"])
+        self.assertEqual(self.models.detect.call_count, 6)
+
+    def test_missing_reference_and_corrupt_checkpoint_are_rebuilt(self):
+        scenes = self.scenes()
+        with patch("preprocessing.faces.FaceModels", return_value=self.models):
+            process_faces(scenes, self.folder)
+            (self.folder / "faces/character_001.jpg").unlink()
+            rebuilt = process_faces(scenes, self.folder)
+            self.assertEqual(len(rebuilt["characters"]), 1)
+            (self.folder / "characters.json").write_text("invalid json", encoding="utf-8")
+            self.assertEqual(process_faces(scenes, self.folder)["status"], "completed")
+        self.assertEqual(self.models.detect.call_count, 9)
+
+    def test_invalid_embedding_and_settings_are_rejected(self):
+        for vector in ([], [0., 0.], [float("nan"), 1.]):
+            with self.subTest(vector=vector), self.assertRaises(ValueError):
+                normalize_embedding(vector)
+        for settings in (FaceSettings(match_similarity=.2), FaceSettings(min_sharpness=float("nan")),
+                         FaceSettings(min_face_size=0)):
+            with self.assertRaises(ValueError):
+                settings.validate()
+
+    def test_model_download_is_atomic_verified_and_reused(self):
+        content = b"verified model content"
+        checksum = hashlib.sha256(content).hexdigest()
+        model = {"test": ("test", "model.onnx", checksum)}
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("test/model.onnx", content)
+        package = buffer.getvalue()
+        package_hash = hashlib.sha256(package).hexdigest()
+        with patch("preprocessing.faces.MODELS", model), patch("preprocessing.faces.PACKAGE_SHA256", package_hash), \
+                patch("urllib.request.urlopen", return_value=io.BytesIO(package)) as fetch:
+            paths = download_models(self.folder / "models")
+            self.assertEqual(paths["test"].read_bytes(), content)
+            self.assertEqual(download_models(self.folder / "models"), paths)
+            fetch.assert_called_once()
+        paths["test"].write_bytes(b"damaged")
+        (self.folder / "models/buffalo_m.zip").write_bytes(b"damaged archive")
+        with patch("preprocessing.faces.MODELS", model), patch("urllib.request.urlopen", return_value=io.BytesIO(b"wrong")):
+            with self.assertRaisesRegex(RuntimeError, "Cannot prepare"):
+                download_models(self.folder / "models")
+        self.assertEqual(paths["test"].read_bytes(), b"damaged")
+        self.assertFalse(paths["test"].with_suffix(".download").exists())
+        self.assertFalse((self.folder / "models/buffalo_m.download").exists())
+
+    def test_matching_uses_multiple_views_without_creating_a_second_id(self):
+        bank = [{"character_id": "character_001", "embedding": [1., 0., 0.],
+                 "prototypes": [[1., 0., 0.], [.7, .714, 0.]]}]
+        self.assertEqual(match_character([0., 1., 0.], bank, self.settings)[:2],
+                         ("character_001", "matched"))
+
+    def test_reference_bank_only_learns_from_confident_matches(self):
+        analyze_faces(self.image, self.models, self.characters, self.folder, self.settings)
+        self.models.embed.return_value = np.array([.8, .6, 0.])
+        analyze_faces(self.image, self.models, self.characters, self.folder, self.settings)
+        self.assertEqual(len(self.characters[0]["prototypes"]), 2)
+        # This matches, but its weaker score must not become a new reference.
+        self.models.embed.return_value = np.array([.5, 0., .866])
+        result = analyze_faces(self.image, self.models, self.characters, self.folder, self.settings)
+        self.assertEqual(result[0]["match_status"], "matched")
+        self.assertEqual(len(self.characters[0]["prototypes"]), 2)
+
+    def test_weaker_face_can_match_but_cannot_create_a_reference(self):
+        self.models.detect.return_value[0][2:4] = 50
+        result = analyze_faces(self.image, self.models, self.characters, self.folder, self.settings)
+        self.assertEqual(result[0]["quality_reason"], "weak_reference")
+        self.assertEqual(len(self.characters), 0)
+        self.characters.append({"character_id": "character_001", "embedding": [1., 0., 0.]})
+        result = analyze_faces(self.image, self.models, self.characters, self.folder, self.settings)
+        self.assertEqual(result[0]["character_id"], "character_001")
+
+    def test_strong_profile_cannot_seed_the_reference_bank(self):
+        self.models.detect.return_value[0][8:10] = [65, 40]
+        result = analyze_faces(self.image, self.models, self.characters, self.folder, self.settings)
+        self.assertEqual(result[0]["quality_reason"], "profile_reference")
+        self.assertEqual(self.characters, [])
+        self.characters.append({"character_id": "character_001", "embedding": [1., 0., 0.]})
+        result = analyze_faces(self.image, self.models, self.characters, self.folder, self.settings)
+        self.assertEqual(result[0]["character_id"], "character_001")
+
+    def test_second_pass_links_an_earlier_face_to_a_later_character(self):
+        scenes = self.scenes()
+        self.models.embed.side_effect = [np.array(vector) for vector in
+                                       ([1., 0., 0.], [.325, .946, 0.], [0., 1., 0.])]
+        with patch("preprocessing.faces.FaceModels", return_value=self.models):
+            result = process_faces(scenes, self.folder)
+        faces = [frame["faces"][0] for frame in result["frames"]]
+        self.assertEqual([face["character_id"] for face in faces],
+                         ["character_001", "character_002", "character_002"])
+        self.assertTrue(faces[1]["matched_on_second_pass"])
+        # Query embeddings stay in the local bank, not in scene face metadata.
+        self.assertNotIn("embedding", faces[1])
+
+    def test_second_pass_preserves_same_frame_identity_exclusion(self):
+        self.models.detect.return_value *= 2
+        with patch("preprocessing.faces.FaceModels", return_value=self.models):
+            result = process_faces(self.scenes(), self.folder)
+        for frame in result["frames"]:
+            self.assertEqual(frame["faces"][0]["character_id"], "character_001")
+            self.assertIsNone(frame["faces"][1]["character_id"])
+
+    def test_second_pass_revokes_a_match_when_a_later_character_is_a_competitor(self):
+        face = {"face_id": "face_01", "character_id": "character_001", "match_status": "matched"}
+        state = {"characters": [
+            {"character_id": "character_001", "embedding": [1., 0., 0.]},
+            {"character_id": "character_002", "embedding": [0., 1., 0.]},
+        ], "frames": [{"faces": [face], "queries": [{"face_id": "face_01", "embedding": [.7, .714, 0.]}]}]}
+        reconcile_faces(state, self.settings)
+        self.assertIsNone(face["character_id"])
+        self.assertEqual(face["match_status"], "uncertain")
+
+
 class MediaTests(unittest.TestCase):
     """Use real decoding, detection, JPEG encoding, and FFmpeg audio extraction."""
 
@@ -428,7 +681,7 @@ class MediaTests(unittest.TestCase):
             "-f", "lavfi", "-i", "color=c=green:s=160x120:r=25:d=1",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", str(silent),
         ], capture_output=True, check=True)
-        folder = process_video(silent, self.root / "silent_output")
+        folder = process_video(silent, self.root / "silent_output", skip_faces=True)
         scenes = load_json(folder / "scenes.json")["scenes"]
         self.assertEqual(len(scenes), 1)
         self.assertEqual(scenes[0]["transcript_text"], "")

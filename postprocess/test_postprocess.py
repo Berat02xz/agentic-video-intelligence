@@ -1,0 +1,101 @@
+"""HTTP checks for video seeking and the viewer's restricted file access."""
+
+import json
+import threading
+import unittest
+from functools import partial
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from .serve import ViewerHandler
+
+
+class ViewerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temporary = TemporaryDirectory()
+        cls.root = Path(cls.temporary.name).resolve()
+        folder = cls.root / "example"
+        (folder / "analysis").mkdir(parents=True)
+        (folder / "analysis" / "scenes_analysis.json").write_text('{"frames": []}', encoding="utf-8")
+        (folder / "manifest.json").write_text(json.dumps({
+            "original_filename": "Trailer.mp4", "source_path": "source.mp4",
+        }), encoding="utf-8")
+        # Bytes are enough to verify HTTP transport; no video decoder is involved.
+        cls.video = bytes(range(100))
+        (folder / "source.mp4").write_bytes(cls.video)
+        (cls.root / ".env").write_text("private fixture", encoding="utf-8")
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), partial(ViewerHandler, data_dir=cls.root))
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join()
+        cls.temporary.cleanup()
+
+    def request(self, path="/data/example/source.mp4", *, method="GET", headers=None):
+        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            connection.request(method, path, headers=headers or {})
+            response = connection.getresponse()
+            return response.status, dict(response.getheaders()), response.read()
+        finally:
+            connection.close()
+
+    def test_source_discovery(self):
+        status, _, body = self.request("/api/videos")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["videos"][0]["source_path"], "source.mp4")
+
+    def test_full_video_response(self):
+        status, headers, body = self.request()
+        self.assertEqual(status, 200)
+        self.assertEqual(body, self.video)
+        self.assertEqual(headers["Content-Type"], "video/mp4")
+        self.assertEqual(headers["Accept-Ranges"], "bytes")
+
+    def test_head_has_no_body(self):
+        status, headers, body = self.request(method="HEAD")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Length"], "100")
+        self.assertEqual(body, b"")
+
+    def test_partial_ranges(self):
+        for requested, start, end in [("bytes=10-19", 10, 19), ("bytes=90-", 90, 99),
+                                      ("bytes=-8", 92, 99), ("bytes=95-999", 95, 99),
+                                      ("bytes=-999", 0, 99)]:
+            with self.subTest(range=requested):
+                status, headers, body = self.request(headers={"Range": requested})
+                self.assertEqual(status, 206)
+                self.assertEqual(body, self.video[start:end + 1])
+                self.assertEqual(headers["Content-Range"], f"bytes {start}-{end}/100")
+                self.assertEqual(int(headers["Content-Length"]), len(body))
+
+    def test_invalid_ranges(self):
+        for requested in ["bytes=100-", "bytes=20-10", "bytes=-0", "bytes=-", "bytes=0-1,5-6"]:
+            with self.subTest(range=requested):
+                status, headers, body = self.request(headers={"Range": requested})
+                self.assertEqual(status, 416)
+                self.assertEqual(headers["Content-Range"], "bytes */100")
+                self.assertEqual(body, b"")
+
+    def test_private_and_unregistered_files_are_not_served(self):
+        for path in ["/.env", "/data/example/manifest.json", "/data/example/../.env",
+                     "/data/example/%2e%2e/.env", "/data/example/other.mp4"]:
+            with self.subTest(path=path):
+                self.assertEqual(self.request(path)[0], 404)
+
+    def test_manifest_cannot_register_a_private_file(self):
+        folder = self.root / "invalid"
+        folder.mkdir()
+        (folder / "manifest.json").write_text('{"source_path": "../.env"}', encoding="utf-8")
+        self.assertEqual(self.request("/data/invalid/source.mp4")[0], 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

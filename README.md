@@ -6,7 +6,7 @@ This research project is being developed as a diploma thesis. Users will be able
 
 ## Project status
 
-The local preprocessing pipeline and structured frame analysis are implemented. Preprocessing registers videos, detects cuts, extracts frames/audio, and transcribes speech. The `process/` stage analyzes optimized frames with GPT-6 Luna through immediate requests or the Batch API. The frontend, database, embeddings, retrieval, and MCP integration below remain planned.
+The local preprocessing pipeline and structured frame analysis are implemented. Preprocessing registers videos, detects cuts, extracts frames/audio, matches anonymous characters locally, and transcribes speech. The `process/` stage analyzes labeled, optimized frames with GPT-6 Luna through immediate requests or the Batch API. Character descriptions include appearance, visible actions, expressions, and cautious emotion interpretations. The frontend, database, embeddings, retrieval, and MCP integration below remain planned.
 
 ## GitHub repository description
 
@@ -56,7 +56,8 @@ flowchart TD
     C --> D[Extract audio]
     C --> E[Select and extract frames]
     D --> F[Timestamped transcription]
-    E --> G[Structured visual analysis]
+    E --> K[Local face detection and character matching]
+    K --> G[Structured visual analysis with character IDs]
     F --> H[Build timestamped segments]
     G --> H
     H --> I[Generate embeddings and update indexes]
@@ -315,6 +316,7 @@ preprocessing/
     process_video.py          # CLI, pipeline stages, logging, and resume logic
     video.py                  # Metadata and audio extraction
     scenes.py                 # Cut detection and representative JPEGs
+    faces.py                  # Local CPU face detection, character bank, and checkpoints
     transcription.py          # Local speech recognition and scene matching
     storage.py                # Source registration and JSON persistence
     test_preprocessing.py     # All automated preprocessing tests
@@ -341,6 +343,9 @@ data/<video_id>/
     audio.wav                # Mono 16 kHz audio; absent for videos without audio
     transcript.json          # Full timestamped transcript, language, and status
     scenes.json              # Scene boundaries, frame references, and matched speech
+    characters.json          # Anonymous character bank, embeddings, and frame checkpoints
+    faces/
+        character_001.jpg    # One clear aligned reference crop per character
     frames/
         scene_0001.jpg
         scene_0002.jpg
@@ -376,9 +381,36 @@ Example scene record:
 
 ### Progress, debugging, and reruns
 
-The console reports registration, metadata inspection, scene/frame processing, audio extraction, transcription, and scene matching. Scene detection has a progress bar, frame extraction reports each saved image, and transcription reports the audio timestamp reached. `--debug` adds transcript text and diagnostic details. `processing.log` records pipeline events after source registration, including failures.
+The console reports seven steps: registration, metadata inspection, scenes/frames, face matching, audio extraction, transcription, and transcript matching. Face matching reports detections, assigned faces, and bank size for every frame. Scene detection has a progress bar, frame extraction reports each saved image, and transcription reports the audio timestamp reached. `--debug` adds transcript text and diagnostic details. `processing.log` records pipeline events after source registration, including failures.
 
-Run the same command to resume: completed stages are reused when their settings match and output files exist and are nonempty. Unreadable JSON results are rebuilt. Changing scene settings rebuilds scenes/frames; changing transcription settings reruns speech recognition. `--force` rebuilds every processing stage. Run only one process per video output folder at a time.
+Run the same command to resume: completed stages are reused when their settings match and output files exist and are nonempty. Unreadable JSON results are rebuilt. Changing scene settings rebuilds scenes/frames; changing transcription settings reruns speech recognition. `--force` rebuilds every processing stage. A per-video lock prevents simultaneous preprocessing writes.
+
+### Anonymous character matching
+
+Face matching runs by default on CPU using [InsightFace buffalo_m](https://github.com/deepinsight/insightface/blob/master/python-package/docs/model_zoo.md): SCRFD-2.5GF detection and ArcFace ResNet50 recognition. First use downloads the official release archive (276 MB) to `models/faces/`, outside Git, and extracts only the detector and recognizer. The archive and individual model files are checked with pinned SHA-256 fingerprints and saved atomically. Subsequent runs work offline. InsightFace's code is MIT licensed; its supplied pretrained models are restricted to non-commercial research use. No GPU setup, training, or recognition API is required.
+
+Each frame is processed in order. Faces that pass the matching quality checks are compared with the saved bank using cosine similarity. A strong, unambiguous match reuses `character_001` or another existing ID. A clearly different face only gets a new ID if it passes stricter reference checks, including a landmark-based pose check that excludes strong profiles. Each character keeps one reference crop and at most three confident, distinct embedding prototypes. Prototype updates also have to match the original anchor to limit identity drift. Intermediate similarities, competing matches, small faces, and blurry faces keep `character_id: null`; they do not create a bank entry. Two separate detections in the same frame cannot silently receive the same character ID. Similarity is a comparison score, not a probability that the identity is correct.
+
+After building the bank, a second local pass revisits earlier faces against all known characters. It can link a face to a character first seen clearly later in the video, and revoke a provisional match if a later character makes it ambiguous. It never creates identities or adds prototypes from uncertain guesses. Query embeddings are checkpointed privately inside `characters.json`; only boxes, IDs, quality metadata, and matching results are attached to `scenes.json` and the analysis requests.
+
+`characters.json` checkpoints the bank and completed frames after every image. It stores embeddings locally; embeddings and reference crops are never sent to OpenAI. Each frame in `scenes.json` also contains its `faces` list:
+
+```json
+{
+  "face_id": "face_01",
+  "character_id": "character_001",
+  "bbox": [120, 80, 100, 140],
+  "match_status": "matched",
+  "similarity": 0.72,
+  "sharpness": 180.0
+}
+```
+
+`bbox` is `[x, y, width, height]` in original frame pixels. `face_id` is local to one frame; `character_id` is shared across this video's frames. Status is `new`, `matched`, `uncertain`, or `low_quality`; low-quality records include a reason. These are anonymous appearance groups, not verified real identities or character names.
+
+Interrupted runs preserve IDs and reuse completed face work. Changing face settings, frame contents/order, or model/version fingerprints rebuilds the bank; IDs can then change. `--force` also resets it. Do not treat these IDs as permanent across different videos or rebuilt banks. `--skip-faces` clears the frame mappings for that run while retaining the previous bank on disk for a later normal run.
+
+Defaults use a 640-by-640 detection input with confidence at least 0.6 and compare aligned embeddings from original-resolution frames. Matching requires a source-frame face side of at least 40 pixels and aligned grayscale Laplacian variance of at least 20; creating or updating a reference requires at least 60 pixels and variance 60, plus sufficiently balanced eye/nose landmarks. A best similarity of at least 0.35, with at least 0.08 separation from the next character, accepts a match; at most 0.30 permits a new character if reference quality is sufficient. Cosine similarity is an embedding score, not a confidence percentage. These are starting heuristics, not calibrated accuracy guarantees. Scores from the old SFace model cannot be reused as ArcFace thresholds. Profiles, lighting, occlusion, and appearance changes can cause missed faces, duplicate groups, or incorrect matches. A single midpoint frame also cannot enumerate everyone who appears throughout a scene. Evaluate a labeled sample for the thesis before treating character occurrence counts as complete.
 
 Transcription settings include the result version and word-timestamp mode. Existing results from the earlier segment-only implementation automatically trigger new transcription on the next normal run, while reusing frames and audio. Legacy transcripts without word timestamps are rejected by the matching function instead of spreading whole segments across scenes.
 
@@ -394,7 +426,13 @@ Videos without audio finish successfully with transcription marked as skipped. `
 | `--model` | `small` | Whisper model name or local model directory |
 | `--device` | `cpu` | Select `cpu` or `cuda` |
 | `--language` | Automatic | Set a language code such as `en` or `mk` |
-| `--skip-transcription` | Off | Process scenes and audio only |
+| `--skip-transcription` | Off | Omit speech recognition |
+| `--skip-faces` | Off | Omit local character matching |
+| `--face-detection-score` | `0.6` | Minimum SCRFD detection confidence |
+| `--face-min-size` | `40` | Minimum face side for matching in original pixels |
+| `--face-min-sharpness` | `20` | Minimum aligned-face sharpness for matching |
+| `--face-match-similarity` | `0.35` | Minimum accepted cosine similarity |
+| `--face-new-similarity` | `0.30` | Maximum similarity for creating a new character |
 | `--no-vad` | Off | Disable speech filtering to investigate missed dialogue |
 | `--force` | Off | Rebuild processing outputs |
 | `--debug` | Off | More detailed logs and tracebacks |
@@ -405,7 +443,7 @@ Videos without audio finish successfully with transcription marked as skipped. `
 .\.venv\Scripts\python.exe -m unittest preprocessing.test_preprocessing -v
 ```
 
-All 37 tests live in one file. They cover JSON persistence, source registration, complete-utterance assignment at scene boundaries, long parent segments, exclusion of silence from matching, pipeline outputs/logging, configuration changes, recovery, reruns, legacy-cache migration, and invalid inputs. Media integration tests generate small videos and check real hard-cut detection, JPEG contents, no-cut/no-audio handling, delayed-audio alignment, and extracted WAV format. Speech recognition is mocked in automated tests so they do not download models or depend on GPU hardware; the Windows-specific GPU-library test is skipped on other operating systems.
+All preprocessing tests live in one file. They cover JSON persistence, source registration, utterance matching, pipeline recovery/logging, locking, character reuse, blurry/small faces, ambiguous matches, per-frame checkpoints, stale inputs, and verified model downloads. Media integration tests generate small videos and check real hard-cut detection, JPEG contents, no-cut/no-audio handling, delayed-audio alignment, and extracted WAV format. Speech and face models are mocked in automated tests so they do not download models or depend on GPU hardware; the Windows-specific GPU-library test is skipped on other operating systems.
 
 ### Current preprocessing limits
 
@@ -417,7 +455,7 @@ All 37 tests live in one file. They cover JSON persistence, source registration,
 
 ## Structured frame analysis
 
-This second stage reads existing `scenes.json`, frame JPEGs, and `transcript.json`. It sends one optimized frame per request, including the scene's complete timestamped utterances when present. The original frames and preprocessing outputs are preserved.
+This second stage reads existing `scenes.json`, frame JPEGs, `transcript.json`, and character mappings when available. It sends one optimized frame per request, including face labels and the scene's complete timestamped utterances when present. Labels identify the frame-local face and its anonymous character ID; no reference sheet or extra image is required. Original frames are preserved.
 
 ### Setup and credentials
 
@@ -442,6 +480,7 @@ Run from the repository root. The original video's contents identify its existin
 
 ```powershell
 # Prepare all frames locally; no key or API requests are needed.
+.\.venv\Scripts\python.exe -m preprocessing.process_video ".\Videos\Dune_ 3_Trailer.mp4"
 .\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --dry-run
 
 # Small paid pilot: analyze the first three frames immediately.
@@ -464,7 +503,7 @@ Running the original Batch command again checks the existing jobs instead of sub
 process/
     __init__.py
     analyze_frames.py        # CLI, evidence preparation, cache, results, and recovery
-    images.py                # Optimized JPEG copies
+    images.py                # Optimized JPEG copies with scaled face boxes and labels
     schema.py                # Pydantic response contract and grounded analysis prompt
     openai_client.py         # Requests, response validation, usage, and Batch submission
     test_process.py          # All frame-analysis tests; no paid requests
@@ -476,17 +515,27 @@ The pipeline function can also be imported by a future worker. It uses the same 
 
 ### Response contract and evidence
 
-OpenAI [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs) enforce the required fields and reject extra fields. The program validates the response again before saving usable analysis. All fields are required; unknown settings and absent dialogue are `null`, while absent observations use empty arrays.
+OpenAI [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs) enforce the required fields and reject extra fields. The program validates the response again before saving usable analysis, including face/character pairings and IDs referenced in visual prose. All fields are required; unknown values use `null` and absent observations use empty arrays. Up to six individually distinguishable people go in `characters`; `subjects` describes crowds and salient non-person subjects. Each character has at most three actions, without repeating them at scene level.
 
 Illustrative model response:
 
 ```json
 {
-  "visual_summary": "A person wearing a backpack stands beside a vehicle on a desert road.",
+  "visual_summary": "character_001 stands beside a vehicle on a desert road.",
   "setting": "Desert roadside",
-  "subjects": ["Person wearing a dark jacket and backpack"],
+  "characters": [
+    {
+      "face_id": "face_01",
+      "character_id": "character_001",
+      "appearance": "Wearing a dark jacket and backpack",
+      "facial_expression": "Furrowed brow and tightly pressed lips",
+      "apparent_emotion": "Appears tense",
+      "actions": ["Standing beside the vehicle"]
+    }
+  ],
+  "subjects": [],
   "objects": ["Vehicle", "Backpack"],
-  "visible_actions": ["Standing beside the vehicle"],
+  "visible_actions": [],
   "visible_text": [],
   "dialogue_summary": null,
   "limitations": []
@@ -495,13 +544,15 @@ Illustrative model response:
 
 Visual observations must come from the image. Dialogue context may extend beyond the scene and may be spoken off-screen; it cannot identify the pictured speaker or prove that an event is visible. A single image cannot establish a sequence of actions. Schema validity does not guarantee factual accuracy; review representative outputs for the thesis evaluation.
 
-Python attaches the video/scene IDs, source frame path/timestamp, scene interval, original speech text/timestamps, requested/returned model, request settings, schema/prompt versions, response ID, and token usage. Successful records also get deterministic `retrieval_text` containing visual descriptions, salient details, and the complete original dialogue. Embeddings are a later stage; this script does not create vectors or a search index.
+OpenAI describes supplied identities rather than assigning them. Unknown detected faces use their supplied `face_id` with a null character ID. People without a detected face use null IDs. Expressions describe visible cues; apparent emotions are tentative interpretations supported by expression or posture and remain null when unclear. The pipeline does not infer inner thoughts or diagnoses. Application-added labels must not appear in `visible_text`.
+
+Python attaches the video/scene IDs, source frame path/timestamp, scene interval, face mappings, original speech text/timestamps, requested/returned model, request settings, schema/prompt versions, response ID, and token usage. Successful records also get deterministic `retrieval_text` containing character IDs, appearance, expression, apparent emotion, actions, limitations, and the complete original dialogue. Retrieval text marks emotions as interpretations. Search embeddings are a later stage; this script does not create a search index.
 
 ### Saved files
 
 ```text
 data/<video_id>/analysis/
-    optimized_frames/        # JPEG copies; original frames stay in frames/
+    optimized_frames/        # Labeled JPEG copies; original frames stay in frames/
     preview.json             # Local dry-run metadata and response schema
     manifest.json            # Current selection and persistent Batch jobs
     results/<request_id>.json # Validated outcomes and attempt/usage history
@@ -536,7 +587,9 @@ Defaults are `gpt-6-luna`, reasoning `none`, a 768-pixel longest edge, JPEG qual
 
 Console and file logs report preparation, resolutions, dialogue presence, cache reuse, submissions, Batch counts/status, outcomes, token usage, and estimated cost. Immediate requests have bounded SDK retries; authentication, access, invalid configuration, and quota errors stop further requests. A refusal is stored without repeatedly paying to request it again. Incomplete or invalid responses remain failed; increase the output ceiling or inspect settings before retrying recurring failures.
 
-The cache ID includes image contents, dialogue and timestamps, model, image settings, prompt/schema, and token ceiling. Results are saved atomically. A per-video file lock prevents simultaneous runs from submitting the same work. Batch inputs are streamed into files limited to 1,000 requests and 100 MB each, below the [provider limits](https://developers.openai.com/api/docs/guides/batch). Images use embedded data URLs, so public hosting is unnecessary.
+The cache ID includes image contents, face mappings, dialogue and timestamps, model, image settings, prompt/schema, and token ceiling. Results are saved atomically. A per-video file lock prevents simultaneous runs from submitting the same work. Batch inputs are streamed into files limited to 1,000 requests and 100 MB each, below the [provider limits](https://developers.openai.com/api/docs/guides/batch). Images use embedded data URLs, so public hosting is unnecessary.
+
+Schema/prompt version 2 adds character observations. Earlier paid results remain readable with an empty character list, including when collecting older Batch jobs. A new analysis run requests the richer schema and is charged for fresh requests. A dry run only writes the preview and optimized images; it leaves existing analysis results and their combined snapshot intact.
 
 Batch creation disables automatic retries and records a submission marker before sending. If a connection fails after submission, the next run searches existing jobs by that marker. If acceptance cannot be confirmed, it stops to avoid a duplicate charge. To recover manually, check the OpenAI Batch dashboard: set the matching job's `batch_id` in `analysis/manifest.json` if it exists, or set its `status` back to `prepared` only after confirming no job was accepted. Keep the `submission_id` and input file references intact.
 
@@ -551,3 +604,35 @@ Exit codes: `0` for a successful dry run, completed analysis, or pending submiss
 ```
 
 Frame-analysis tests use real temporary JPEG/JSON files and mocked provider responses. They cover image sizing, source preservation, dialogue attribution, strict output validation, refusals/incomplete responses, cache invalidation, usage accounting, retries, Batch file limits, out-of-order imports, expired partial jobs, submission recovery, and concurrency protection. They never require a key, paid request, or GPU.
+
+## Local debug viewer
+
+`postprocess/` contains a small vanilla HTML/CSS/JavaScript viewer for existing results. Start it from the repository root:
+
+```powershell
+.\.venv\Scripts\python.exe -m postprocess.serve
+```
+
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000) and keep the terminal running. Stop with `Ctrl+C`. Use `--port 8001` if port 8000 is occupied, or `--data-dir data/comparison` to inspect another output root. No extra dependencies, build step, API key, or paid requests are needed.
+
+The video selector discovers `data/<video_id>/analysis/scenes_analysis.json` files automatically. Browse all frames, choose a character from the dropdown or reference thumbnails, search descriptions/transcripts/IDs, and filter by request status. Character filtering includes both preprocessing assignments saved in each result and model-described characters. Unidentified people can be filtered separately; scene-local `face_01` IDs are never treated as global character IDs.
+
+Cards show scene/frame timestamps, the original assigned transcript with its speech interval, and character appearance, expression, apparent emotion, and actions. Switch between labeled optimized images and original frames. Expand scene details for objects, visible text, limitations, and local matching scores, or expand raw JSON to inspect the full saved record. Reload data after processing produces another snapshot. Counts describe the frames in that snapshot; a limited analysis run only displays its selected frames. Reference thumbnails come from the current `characters.json` bank.
+
+Hover over a frame to play its scene with audio muted. Leaving the preview stops it and restores the frame image. Click **Play scene** to keep playing, or **Audio off** to enable sound and keep playing; click **Audio on** to mute again. **Stop scene** ends a clicked preview. Playback starts at the saved scene start time and stops at its end, rather than following the transcript's potentially longer interval. Only one scene plays at a time, and filtering, changing videos, or hiding the page stops playback. These buttons also work on touch devices.
+
+Playback uses the registered `source.mp4` (or other source container) already inside the video's output folder. The server supports byte-range requests for seeking; one shared player loads video only on interaction. If the source is missing, playback is disabled. Browser codec support still applies: MP4 with H.264 video and AAC audio is the most practical input for this viewer; an unsupported container or codec produces a playback message. No clips are generated, and the source video and analysis remain unchanged.
+
+```text
+postprocess/
+    __init__.py
+    serve.py          # Local server and automatic discovery of saved analysis
+    index.html        # Viewer controls and layout
+    style.css         # Small responsive stylesheet
+    viewer.js         # Load JSON, filter records, and render readable evidence
+    test_postprocess.py # HTTP seeking and restricted file access checks
+```
+
+Run the viewer's HTTP checks with `.\.venv\Scripts\python.exe -m unittest postprocess.test_postprocess`.
+
+The server binds to localhost and only serves these viewer assets, analysis snapshots, character metadata, frame/reference JPEGs, and the registered source video. It does not expose the repository root or `.env`, modify outputs, or trigger processing. React, search indexing, chatbot retrieval, and MCP integration remain later work.

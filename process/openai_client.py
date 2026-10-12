@@ -11,7 +11,7 @@ from pathlib import Path
 
 from openai import APIConnectionError, APIStatusError, OpenAI
 
-from .schema import FrameAnalysis, PROMPT, response_format
+from .schema import PROMPT, SCHEMA_VERSION, parse_analysis, response_format, validate_character_links
 
 LOGGER = logging.getLogger(__name__)
 TERMINAL_BATCH_STATES = {"completed", "failed", "expired", "cancelled"}
@@ -55,12 +55,14 @@ def request_body(item: dict, folder: Path, settings: Settings) -> dict:
     """Encode only the optimized image and the scene's timestamped context."""
     encoded = base64.b64encode((folder / item["image"]["path"]).read_bytes()).decode("ascii")
     source = item["source"]
-    # IDs and filesystem paths stay local; they do not help the model understand an image.
+    # Filesystem/video IDs stay local. Face IDs identify the labels drawn on the image.
     context = {
         "scene_interval": [source["scene_start_time"], source["scene_end_time"]],
         "frame_timestamp": source["frame_timestamp"],
         "dialogue_context": [{key: segment[key] for key in ("start_time", "end_time", "text")}
                              for segment in source["dialogue_context"]],
+        "face_context": [{key: face[key] for key in ("face_id", "character_id")}
+                         for face in source.get("faces", [])],
     }
     return {
         "model": settings.model, "instructions": PROMPT,
@@ -75,7 +77,8 @@ def request_body(item: dict, folder: Path, settings: Settings) -> dict:
     }
 
 
-def interpret_response(body: dict, has_dialogue: bool) -> tuple[str, dict | None, str | None]:
+def interpret_response(body: dict, has_dialogue: bool, faces: list[dict] | None = None,
+                       *, schema_version: int = SCHEMA_VERSION) -> tuple[str, dict | None, str | None]:
     """Accept completed, schema-valid responses; preserve refusals as terminal results."""
     if body.get("status") != "completed" or body.get("error"):
         reason = body.get("incomplete_details", {}) or {}
@@ -90,9 +93,13 @@ def interpret_response(body: dict, has_dialogue: bool) -> tuple[str, dict | None
             if content.get("type") == "output_text":
                 texts.append(content["text"])
     try:
-        analysis = FrameAnalysis.model_validate_json("".join(texts))
+        analysis = parse_analysis("".join(texts), schema_version)
     except ValueError:
         return "failed", None, "Response failed the frame-analysis schema validation."
+    try:
+        validate_character_links(analysis, faces or [])
+    except ValueError:
+        return "failed", None, "Response used an unknown, repeated, or mismatched face/character ID."
     if not has_dialogue and analysis.dialogue_summary is not None:
         return "failed", None, "Response invented dialogue for a scene with no transcript."
     return "completed", analysis.model_dump(), None

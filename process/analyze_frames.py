@@ -22,7 +22,7 @@ from .openai_client import (
     Settings, TERMINAL_BATCH_STATES, api_error, create_client, estimate_cost,
     interpret_response, request_body, submit_batch, write_batch_files,
 )
-from .schema import FrameAnalysis, PROMPT, PROMPT_VERSION, SCHEMA_VERSION, response_format
+from .schema import PROMPT, PROMPT_VERSION, SCHEMA_VERSION, parse_analysis, response_format, validate_character_links
 
 LOGGER = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -54,74 +54,90 @@ def validate_interval(record: dict, label: str) -> None:
 
 def prepare_requests(folder: Path, settings: Settings, limit: int | None = None) -> list[dict]:
     """Join scene speech references and generate deterministic frame request IDs."""
-    settings.validate()
-    if limit is not None and limit <= 0:
-        raise ValueError("Frame limit must be positive.")
-    document = load_json(folder / "scenes.json")
-    video_id = document.get("video_id")
-    if not isinstance(video_id, str) or not video_id:
-        raise ValueError("scenes.json must contain a video_id.")
-    transcript_path = folder / "transcript.json"
-    transcript = load_json(transcript_path) if transcript_path.exists() else {"segments": []}
-    segments = {segment["segment_id"]: segment for segment in transcript["segments"]}
-    if len(segments) != len(transcript["segments"]):
-        raise ValueError("Transcript segment IDs must be unique.")
-    items = []
-    seen = set()
-    request_ids = set()
-    for scene in document["scenes"]:
-        scene_id = scene["scene_id"]
-        if not isinstance(scene_id, str) or not scene_id or scene_id in seen:
-            raise ValueError("Scene IDs must be nonempty and unique.")
-        seen.add(scene_id)
-        validate_interval(scene, scene_id)
-        context = []
-        for identifier in scene.get("transcript_segment_ids", []):
-            if identifier not in segments:
-                raise ValueError(f"Missing transcript {identifier}; rerun preprocessing.")
-            segment = segments[identifier]
-            validate_interval(segment, identifier)
-            context.append({key: segment[key] for key in ("segment_id", "start_time", "end_time", "text")})
-        if scene.get("transcript_text", "").strip() and not context:
-            raise ValueError(f"{scene_id} has speech without transcript references; rerun preprocessing.")
-        if not scene["frames"]:
-            raise ValueError(f"{scene_id} has no extracted frames.")
-        for frame in scene["frames"]:
-            source_path = (folder / frame["path"]).resolve()
-            if not source_path.is_relative_to(folder.resolve()):
-                raise ValueError("Frame paths must stay inside the video's output folder.")
-            timestamp = frame["timestamp"]
-            if (isinstance(timestamp, bool) or not isinstance(timestamp, (int, float))
-                    or not math.isfinite(timestamp) or not scene["start_time"] <= timestamp < scene["end_time"]):
-                raise ValueError(f"{scene_id} has a frame outside its scene interval.")
-            image = optimize_frame(source_path, folder / "analysis" / "optimized_frames",
-                                   settings.max_edge, settings.jpeg_quality)
-            image["path"] = image["path"].relative_to(folder).as_posix()
-            source = {
-                "video_id": video_id, "scene_id": scene_id,
-                "scene_start_time": scene["start_time"], "scene_end_time": scene["end_time"],
-                "frame_timestamp": timestamp, "frame_path": frame["path"],
-                "dialogue_context": context,
-            }
-            fingerprint = {
-                "source": source, "image": image, "settings": asdict(settings),
-                "prompt": PROMPT, "prompt_version": PROMPT_VERSION,
-                "format": response_format(), "schema_version": SCHEMA_VERSION,
-            }
-            identifier = hashlib.sha256(json.dumps(
-                fingerprint, sort_keys=True, ensure_ascii=False, allow_nan=False,
-            ).encode("utf-8")).hexdigest()
-            if identifier in request_ids:
-                raise ValueError("Duplicate frame requests found in scenes.json.")
-            request_ids.add(identifier)
-            items.append({"custom_id": identifier, "source": source, "image": image})
-            LOGGER.info("Prepared frame %d: %s at %.2fs, %dx%d, dialogue=%s", len(items),
-                        scene_id, timestamp, image["width"], image["height"], bool(context))
-            if limit is not None and len(items) >= limit:
-                return items
-    if not items:
-        raise ValueError("No scenes to analyze.")
-    return items
+    with FileLock(folder / ".preprocessing.lock", timeout=0):
+        settings.validate()
+        if limit is not None and limit <= 0:
+            raise ValueError("Frame limit must be positive.")
+        document = load_json(folder / "scenes.json")
+        registry_path = folder / "characters.json"
+        registry = load_json(registry_path) if registry_path.exists() else None
+        known_characters = {entry["character_id"] for entry in registry["characters"]} if registry else set()
+        face_frames = {entry["path"]: entry for entry in registry["frames"]} if registry else {}
+        video_id = document.get("video_id")
+        if not isinstance(video_id, str) or not video_id:
+            raise ValueError("scenes.json must contain a video_id.")
+        transcript_path = folder / "transcript.json"
+        transcript = load_json(transcript_path) if transcript_path.exists() else {"segments": []}
+        segments = {segment["segment_id"]: segment for segment in transcript["segments"]}
+        if len(segments) != len(transcript["segments"]):
+            raise ValueError("Transcript segment IDs must be unique.")
+        items = []
+        seen = set()
+        request_ids = set()
+        for scene in document["scenes"]:
+            scene_id = scene["scene_id"]
+            if not isinstance(scene_id, str) or not scene_id or scene_id in seen:
+                raise ValueError("Scene IDs must be nonempty and unique.")
+            seen.add(scene_id)
+            validate_interval(scene, scene_id)
+            context = []
+            for identifier in scene.get("transcript_segment_ids", []):
+                if identifier not in segments:
+                    raise ValueError(f"Missing transcript {identifier}; rerun preprocessing.")
+                segment = segments[identifier]
+                validate_interval(segment, identifier)
+                context.append({key: segment[key] for key in ("segment_id", "start_time", "end_time", "text")})
+            if scene.get("transcript_text", "").strip() and not context:
+                raise ValueError(f"{scene_id} has speech without transcript references; rerun preprocessing.")
+            if not scene["frames"]:
+                raise ValueError(f"{scene_id} has no extracted frames.")
+            for frame in scene["frames"]:
+                source_path = (folder / frame["path"]).resolve()
+                if not source_path.is_relative_to(folder.resolve()):
+                    raise ValueError("Frame paths must stay inside the video's output folder.")
+                timestamp = frame["timestamp"]
+                if (isinstance(timestamp, bool) or not isinstance(timestamp, (int, float))
+                        or not math.isfinite(timestamp) or not scene["start_time"] <= timestamp < scene["end_time"]):
+                    raise ValueError(f"{scene_id} has a frame outside its scene interval.")
+                faces = frame.get("faces", [])
+                if faces:
+                    saved_frame = face_frames.get(frame["path"], {})
+                    if (not registry or registry.get("status") != "completed"
+                            or saved_frame.get("sha256") != file_hash(source_path)
+                            or saved_frame.get("faces") != faces):
+                        raise ValueError("Face mappings are incomplete or stale; rerun preprocessing before analysis.")
+                    if any(face.get("character_id") is not None and face["character_id"] not in known_characters
+                           for face in faces):
+                        raise ValueError("Unknown character in scene metadata; rerun preprocessing.")
+                image = optimize_frame(source_path, folder / "analysis" / "optimized_frames",
+                                       settings.max_edge, settings.jpeg_quality, faces)
+                image["path"] = image["path"].relative_to(folder).as_posix()
+                source = {
+                    "video_id": video_id, "scene_id": scene_id,
+                    "scene_start_time": scene["start_time"], "scene_end_time": scene["end_time"],
+                    "frame_timestamp": timestamp, "frame_path": frame["path"],
+                    "dialogue_context": context,
+                    "faces": faces,
+                }
+                fingerprint = {
+                    "source": source, "image": image, "settings": asdict(settings),
+                    "prompt": PROMPT, "prompt_version": PROMPT_VERSION,
+                    "format": response_format(), "schema_version": SCHEMA_VERSION,
+                }
+                identifier = hashlib.sha256(json.dumps(
+                    fingerprint, sort_keys=True, ensure_ascii=False, allow_nan=False,
+                ).encode("utf-8")).hexdigest()
+                if identifier in request_ids:
+                    raise ValueError("Duplicate frame requests found in scenes.json.")
+                request_ids.add(identifier)
+                items.append({"custom_id": identifier, "source": source, "image": image})
+                LOGGER.info("Prepared frame %d: %s at %.2fs, %dx%d, dialogue=%s", len(items),
+                            scene_id, timestamp, image["width"], image["height"], bool(context))
+                if limit is not None and len(items) >= limit:
+                    return items
+        if not items:
+            raise ValueError("No scenes to analyze.")
+        return items
 
 
 def result_path(folder: Path, item: dict) -> Path:
@@ -140,7 +156,9 @@ def read_result(folder: Path, item: dict) -> dict | None:
         if record["status"] not in {"completed", "refused", "failed"}:
             raise ValueError("Cache status mismatch")
         if record["status"] == "completed":
-            FrameAnalysis.model_validate(record["analysis"])
+            analysis = parse_analysis(record["analysis"], record.get("schema_version", SCHEMA_VERSION))
+            validate_character_links(analysis, item["source"].get("faces", []))
+            record["analysis"] = analysis.model_dump()
         return record
     except (ValueError, KeyError, OSError):
         LOGGER.warning("Ignoring unreadable cached result for %s", item["source"]["scene_id"])
@@ -153,8 +171,13 @@ def save_result(
 ) -> None:
     """Save every completed attempt, including failed/refused responses and usage."""
     status, analysis = "failed", None
+    # Requests saved before face support have no faces key and used schema/prompt v1.
+    version = SCHEMA_VERSION if "faces" in item["source"] else 1
     if body is not None:
-        status, analysis, error = interpret_response(body, bool(item["source"]["dialogue_context"]))
+        status, analysis, error = interpret_response(
+            body, bool(item["source"]["dialogue_context"]), item["source"].get("faces", []),
+            schema_version=version,
+        )
     previous = read_result(folder, item) or {}
     attempts = previous.get("attempts", [])
     identifier = attempt_id or (body or {}).get("id") or uuid.uuid4().hex
@@ -169,7 +192,7 @@ def save_result(
         **item, "status": status, "analysis": analysis, "error": error,
         "requested_model": settings.model, "returned_model": (body or {}).get("model"),
         "response_id": (body or {}).get("id"), "settings": asdict(settings),
-        "prompt_version": PROMPT_VERSION, "schema_version": SCHEMA_VERSION,
+        "prompt_version": PROMPT_VERSION if version == SCHEMA_VERSION else 1, "schema_version": version,
         "usage": usage, "estimated_cost_usd": cost, "attempts": attempts,
     })
     LOGGER.info("%s: %s, input=%s, output=%s, estimated USD=%s", item["source"]["scene_id"],
@@ -198,6 +221,17 @@ def publish_results(folder: Path, items: list[dict], pending_ids: set | None = N
                 value = analysis[field]
                 if value:
                     lines.append(f"{field}: " + (", ".join(value) if isinstance(value, list) else value))
+            for character in analysis["characters"]:
+                identifier = character["character_id"] or "Unidentified person"
+                lines.append(f"{identifier}: {character['appearance']}")
+                if character["facial_expression"]:
+                    lines.append(f"{identifier} expression (observed): {character['facial_expression']}")
+                if character["apparent_emotion"]:
+                    lines.append(f"{identifier} emotion (interpretation): {character['apparent_emotion']}")
+                if character["actions"]:
+                    lines.append(f"{identifier} actions: " + "; ".join(character["actions"]))
+            if analysis["limitations"]:
+                lines.append("Limitations: " + "; ".join(analysis["limitations"]))
             if item["source"]["dialogue_context"]:
                 lines.append("Dialogue: " + " ".join(segment["text"] for segment in item["source"]["dialogue_context"]))
             record["retrieval_text"] = "\n".join(lines)
@@ -414,7 +448,7 @@ def main() -> int:
         LOGGER.error("Interrupted. Rerun the same command to resume saved work.")
         return 130
     except Timeout:
-        LOGGER.error("Another process is analyzing this video. Wait for it to finish.")
+        LOGGER.error("Another process is working on this video. Wait for it to finish.")
         return 1
     except OpenAIError as error:
         LOGGER.error("%s", api_error(error)[0])

@@ -19,7 +19,7 @@ from openai import APIConnectionError, APIStatusError, OpenAI
 from PIL import Image
 from pydantic import ValidationError
 
-from preprocessing.storage import load_json, save_json
+from preprocessing.storage import file_hash, load_json, save_json
 
 from .analyze_frames import (
     analyze_frames, prepare_requests, publish_results, read_result, result_path, save_result,
@@ -33,6 +33,7 @@ from .schema import FrameAnalysis, response_format
 
 def analysis_text(summary="A person stands in a desert.", dialogue=None):
     return {"visual_summary": summary, "setting": "Desert", "subjects": ["Person"],
+            "characters": [],
             "objects": [], "visible_actions": ["Standing"], "visible_text": [],
             "dialogue_summary": dialogue, "limitations": []}
 
@@ -61,6 +62,47 @@ def fake_client():
 
 
 class SchemaAndCostTests(unittest.TestCase):
+    @staticmethod
+    def character(face_id="face_01", character_id="character_001"):
+        return {"face_id": face_id, "character_id": character_id, "appearance": "Dark coat",
+                "facial_expression": "Furrowed brow", "apparent_emotion": "Appears tense",
+                "actions": ["Looking to the left"]}
+
+    def test_character_links_reject_invented_swapped_and_duplicate_ids(self):
+        faces = [{"face_id": "face_01", "character_id": "character_001"},
+                 {"face_id": "face_02", "character_id": None}]
+        from .schema import validate_character_links
+
+        valid = FrameAnalysis.model_validate({**analysis_text(), "characters": [self.character()]})
+        validate_character_links(valid, faces)
+        invalid = [self.character("face_99"), self.character(character_id="character_002"),
+                   self.character(None, "character_001"), self.character("face_02", "character_001")]
+        for character in invalid:
+            with self.subTest(character=character), self.assertRaises(ValueError):
+                validate_character_links(FrameAnalysis.model_validate(
+                    {**analysis_text(), "characters": [character]}), faces)
+        with self.assertRaises(ValueError):
+            validate_character_links(FrameAnalysis.model_validate(
+                {**analysis_text(), "characters": [self.character(), self.character()]}), faces)
+
+    def test_invented_interaction_and_excessive_actions_are_rejected(self):
+        from .schema import validate_character_links
+
+        character = {**self.character(), "actions": ["Looking at character_999"]}
+        with self.assertRaises(ValueError):
+            validate_character_links(FrameAnalysis.model_validate(
+                {**analysis_text(), "characters": [character]}),
+                [{"face_id": "face_01", "character_id": "character_001"}])
+        with self.assertRaises(ValidationError):
+            FrameAnalysis.model_validate({**analysis_text(), "characters": [
+                {**self.character(), "actions": ["Walking"] * 4}]})
+
+    def test_unknown_person_can_have_null_identity_and_emotion(self):
+        character = {**self.character(None, None), "facial_expression": None, "apparent_emotion": None}
+        body = response()
+        body["output"][0]["content"][0]["text"] = json.dumps({**analysis_text(), "characters": [character]})
+        self.assertEqual(interpret_response(body, False)[0], "completed")
+
     def test_schema_requires_every_field_and_forbids_extra_keys(self):
         schema = response_format()
         self.assertTrue(schema["strict"])
@@ -116,6 +158,69 @@ class SchemaAndCostTests(unittest.TestCase):
 
 
 class ProcessTests(unittest.TestCase):
+    def add_faces(self):
+        faces = [{"face_id": "face_01", "character_id": "character_001",
+                  "bbox": [200, 180, 180, 200], "match_status": "new", "similarity": None}]
+        self.document["scenes"][0]["frames"][0]["faces"] = faces
+        save_json(self.folder / "scenes.json", self.document)
+        save_json(self.folder / "characters.json", {
+            "status": "completed", "characters": [{"character_id": "character_001"}],
+            "frames": [{"path": "frames/first.jpg", "sha256": file_hash(self.folder / "frames/first.jpg"),
+                        "faces": faces}],
+        })
+        return faces
+
+    def test_labels_context_cache_and_original_frame_preservation(self):
+        original = self.items()[0]
+        source = self.folder / "frames/first.jpg"
+        contents = source.read_bytes()
+        faces = self.add_faces()
+        labeled = self.items()[0]
+        self.assertNotEqual(labeled["custom_id"], original["custom_id"])
+        self.assertNotEqual(labeled["image"]["sha256"], original["image"]["sha256"])
+        self.assertEqual(contents, source.read_bytes())
+        context = json.loads(request_body(labeled, self.folder, self.settings)["input"][0]["content"][0]["text"])
+        self.assertEqual(context["face_context"], [{"face_id": "face_01", "character_id": "character_001"}])
+        self.assertNotIn("embedding", json.dumps(context))
+        from .images import validate_faces
+        validate_faces(faces, 1280, 720)
+
+    def test_bad_boxes_missing_registry_and_stale_mappings_fail_before_api(self):
+        self.add_faces()
+        for status in ("processing", "completed"):
+            registry = load_json(self.folder / "characters.json")
+            registry["status"] = status
+            registry["frames"][0]["sha256"] = "stale"
+            save_json(self.folder / "characters.json", registry)
+            with self.assertRaisesRegex(ValueError, "stale"):
+                self.items()
+        self.add_faces()
+        (self.folder / "characters.json").unlink()
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.items()
+        from .images import validate_faces
+        for box in ([0, 0, -1, 20], [0, 0, float("nan"), 20], [1270, 0, 20, 20]):
+            with self.subTest(box=box), self.assertRaises(ValueError):
+                validate_faces([{"face_id": "face_01", "character_id": None, "bbox": box}], 1280, 720)
+
+    def test_character_retrieval_and_wrong_identity_response(self):
+        self.add_faces()
+        item = self.items()[0]
+        body = response()
+        text = {**analysis_text(), "characters": [SchemaAndCostTests.character()]}
+        body["output"][0]["content"][0]["text"] = json.dumps(text)
+        save_result(self.folder, item, self.settings, "immediate", body=body)
+        self.assertEqual(publish_results(self.folder, [item])["completed"], 1)
+        retrieval = load_json(self.folder / "analysis/scenes_analysis.json")["frames"][0]["retrieval_text"]
+        self.assertIn("character_001", retrieval)
+        self.assertIn("expression (observed): Furrowed brow", retrieval)
+        self.assertIn("emotion (interpretation): Appears tense", retrieval)
+        text["characters"][0]["character_id"] = "character_002"
+        body["id"] = "wrong_id"
+        body["output"][0]["content"][0]["text"] = json.dumps(text)
+        save_result(self.folder, item, self.settings, "immediate", body=body)
+        self.assertEqual(read_result(self.folder, item)["status"], "failed")
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -308,6 +413,25 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(len(saved["attempts"]), 1)
         self.assertEqual(publish_results(self.folder, [item])["output_tokens"], 250)
 
+    def test_legacy_paid_results_and_batch_responses_remain_readable(self):
+        item = self.items()[0]
+        del item["source"]["faces"]  # A request saved before character support.
+        body = response()
+        old_analysis = analysis_text()
+        del old_analysis["characters"]
+        body["output"][0]["content"][0]["text"] = json.dumps(old_analysis)
+        self.assertEqual(interpret_response(body, False)[0], "failed")
+        save_result(self.folder, item, self.settings, "batch", body=body)
+        record = read_result(self.folder, item)
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(record["schema_version"], 1)
+        self.assertEqual(record["analysis"]["characters"], [])
+        self.assertEqual(publish_results(self.folder, [item])["completed"], 1)
+        # Existing disk entries may also omit the new field entirely.
+        record["analysis"] = old_analysis
+        save_json(result_path(self.folder, item), record)
+        self.assertEqual(read_result(self.folder, item)["analysis"]["characters"], [])
+
     def test_batch_chunks_respect_count_and_byte_limits(self):
         items = self.items()
         jobs = write_batch_files(items, self.folder, self.settings, max_items=1)
@@ -413,6 +537,13 @@ class ProcessTests(unittest.TestCase):
             from filelock import Timeout
             with self.assertRaises(Timeout):
                 analyze_frames(self.folder, dry_run=True)
+
+    def test_preprocessing_lock_blocks_request_preparation(self):
+        from filelock import Timeout
+
+        with FileLock(self.folder / ".preprocessing.lock"):
+            with self.assertRaises(Timeout):
+                self.items()
 
 
 if __name__ == "__main__":
