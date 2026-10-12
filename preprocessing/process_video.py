@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .scenes import detect_scenes, extract_scene_frames
 from .storage import load_json, register_video, save_json
-from .transcription import match_transcript_to_scenes, transcribe_audio
+from .transcription import TRANSCRIPTION_VERSION, match_transcript_to_scenes, transcribe_audio
 from .video import extract_audio, inspect_video
 
 LOGGER = logging.getLogger(__name__)
@@ -21,7 +21,7 @@ def process_video(
     source: Path, output_root: Path = DEFAULT_OUTPUT, *,
     threshold: float = 27.0, min_scene_seconds: float = 0.6,
     model_name: str = "small", device: str = "cpu", language: str | None = None,
-    skip_transcription: bool = False, force: bool = False,
+    skip_transcription: bool = False, force: bool = False, vad_filter: bool = True,
 ) -> Path:
     """Process a local file and return its output directory, resuming saved stages."""
     source = Path(source).resolve()
@@ -131,13 +131,14 @@ def process_video(
             LOGGER.info("Skipping transcription: %s", reason)
         else:
             def prepare_transcript():
-                result = transcribe_audio(folder / "audio.wav", model_name, device, language)
+                result = transcribe_audio(folder / "audio.wav", model_name, device, language, vad_filter)
                 save_json(folder / "transcript.json", result)
                 return result, ["transcript.json"], "transcript.json"
 
             transcript = run_stage("transcription", {
                 "model": model_name, "device": device, "language": language,
-                "compute_type": "int8", "vad_filter": True, "beam_size": 5,
+                "compute_type": "int8", "vad_filter": vad_filter, "beam_size": 5,
+                "word_timestamps": True, "version": TRANSCRIPTION_VERSION,
             }, prepare_transcript)
 
         LOGGER.info("[6/6] Matching transcript segments to scenes")
@@ -177,6 +178,7 @@ def main() -> int:
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--language", help="Language code, e.g. en or mk; omit to detect automatically")
     parser.add_argument("--skip-transcription", action="store_true")
+    parser.add_argument("--no-vad", action="store_true", help="Disable speech filtering to investigate missed speech")
     parser.add_argument("--force", action="store_true", help="Rebuild all stages")
     parser.add_argument("--debug", action="store_true", help="Include diagnostic details and tracebacks")
     args = parser.parse_args()
@@ -192,7 +194,7 @@ def main() -> int:
             args.video, args.output_dir, threshold=args.threshold,
             min_scene_seconds=args.min_scene_seconds, model_name=args.model,
             device=args.device, language=args.language,
-            skip_transcription=args.skip_transcription, force=args.force,
+            skip_transcription=args.skip_transcription, force=args.force, vad_filter=not args.no_vad,
         )
     except KeyboardInterrupt:
         LOGGER.error("Interrupted. Run the same command to resume.")

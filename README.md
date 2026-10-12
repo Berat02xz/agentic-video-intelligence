@@ -349,7 +349,9 @@ data/<video_id>/
 
 Image paths inside `scenes.json` are relative to the video's output folder. Images are actual JPEG files, not embedded inside JSON. All timestamps use seconds relative to the beginning of the video timeline. `audio.wav` preserves delayed audio through leading silence.
 
-Each scene currently has one midpoint frame. Speech crossing a scene boundary is referenced by both overlapping scenes; speech that only touches a boundary is not duplicated. Matching uses whole transcript segments, not word-level clipping. Silent scenes have an empty transcript.
+Each scene currently has one midpoint frame. Scene text preserves each complete recognized utterance (a Whisper transcript segment). Each utterance is assigned once to the scene containing the largest total duration of its spoken words. Word timestamps are used internally to exclude silence gaps from this calculation, so a broad parent timestamp does not spread a sentence across unrelated scenes. Equal scores choose the earlier scene. If all overlapping words have zero-duration timestamps, their time points determine the scene.
+
+`transcript_segment_ids` identify the complete utterances assigned to a scene, and `transcript_text` contains their full text. `scenes.json` has no word-by-word output. Detailed word timings remain in `transcript.json` for matching and debugging. This assigns a representative scene to each utterance: speech may begin before or continue after that scene, so use the full transcript timestamps when displaying subtitles or playing the entire utterance. Timing estimates can still be inaccurate; unusually long word timings are logged for inspection.
 
 Example scene record:
 
@@ -378,6 +380,10 @@ The console reports registration, metadata inspection, scene/frame processing, a
 
 Run the same command to resume: completed stages are reused when their settings match and output files exist and are nonempty. Unreadable JSON results are rebuilt. Changing scene settings rebuilds scenes/frames; changing transcription settings reruns speech recognition. `--force` rebuilds every processing stage. Run only one process per video output folder at a time.
 
+Transcription settings include the result version and word-timestamp mode. Existing results from the earlier segment-only implementation automatically trigger new transcription on the next normal run, while reusing frames and audio. Legacy transcripts without word timestamps are rejected by the matching function instead of spreading whole segments across scenes.
+
+Use `--no-vad` to disable speech filtering while investigating missed dialogue. To compare runs without replacing your default outputs, supply a separate `--output-dir`, for example `--output-dir data/comparison-no-vad`. Disabling filtering can also admit music/noise and produce incorrect text; compare against the audio before choosing a default.
+
 Videos without audio finish successfully with transcription marked as skipped. `--skip-transcription` marks a video with audio as partially processed; a later normal run completes transcription. Explicitly skipping transcription replaces the stored transcript with a skipped result, so use this flag for initial scene-only exploration.
 
 | Option | Default | Purpose |
@@ -389,6 +395,7 @@ Videos without audio finish successfully with transcription marked as skipped. `
 | `--device` | `cpu` | Select `cpu` or `cuda` |
 | `--language` | Automatic | Set a language code such as `en` or `mk` |
 | `--skip-transcription` | Off | Process scenes and audio only |
+| `--no-vad` | Off | Disable speech filtering to investigate missed dialogue |
 | `--force` | Off | Rebuild processing outputs |
 | `--debug` | Off | More detailed logs and tracebacks |
 
@@ -398,7 +405,7 @@ Videos without audio finish successfully with transcription marked as skipped. `
 .\.venv\Scripts\python.exe -m unittest preprocessing.test_preprocessing -v
 ```
 
-All 28 tests live in one file. They cover JSON persistence, source registration, transcript boundary matching, pipeline outputs/logging, configuration changes, recovery, reruns, and invalid inputs. Media integration tests generate small videos and check real hard-cut detection, JPEG contents, no-cut/no-audio handling, delayed-audio alignment, and extracted WAV format. Speech recognition is mocked in automated tests so they do not download models or depend on GPU hardware; the Windows-specific GPU-library test is skipped on other operating systems.
+All 37 tests live in one file. They cover JSON persistence, source registration, complete-utterance assignment at scene boundaries, long parent segments, exclusion of silence from matching, pipeline outputs/logging, configuration changes, recovery, reruns, legacy-cache migration, and invalid inputs. Media integration tests generate small videos and check real hard-cut detection, JPEG contents, no-cut/no-audio handling, delayed-audio alignment, and extracted WAV format. Speech recognition is mocked in automated tests so they do not download models or depend on GPU hardware; the Windows-specific GPU-library test is skipped on other operating systems.
 
 ### Current preprocessing limits
 

@@ -20,6 +20,21 @@ from .transcription import match_transcript_to_scenes, transcribe_audio
 from .video import extract_audio, get_ffmpeg, inspect_video
 
 
+def timed_word(identifier, start, end, text):
+    """Create a saved word record for matching tests."""
+    return {"word_id": identifier, "start_time": start, "end_time": end,
+            "text": text, "probability": 1.0}
+
+
+def recognized_segment(start, end, text):
+    """Create a minimal Faster-Whisper result without running a model."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(start=start, end=end, text=text, words=[
+        SimpleNamespace(start=start, end=end, word=text, probability=1.0),
+    ])
+
+
 class StorageTests(unittest.TestCase):
     def test_unicode_json_round_trip(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -58,21 +73,88 @@ class TranscriptTests(unittest.TestCase):
             {"scene_id": "scene_0002", "start_time": 5.0, "end_time": 10.0},
         ]
 
-    def test_speech_crossing_boundary_is_attached_to_both_scenes(self):
+    def test_sentence_crossing_cut_stays_whole_in_best_scene(self):
         transcript = {"segments": [{"segment_id": "t1", "start_time": 4.0,
-                                     "end_time": 6.0, "text": "Across the cut"}]}
+                                     "end_time": 6.0, "text": "Across the cut", "words": [
+                                         timed_word("w1", 4.0, 4.5, "Across"),
+                                         timed_word("w2", 5.0, 5.3, " the"),
+                                         timed_word("w3", 5.3, 6.0, " cut"),
+                                     ]}]}
         result = match_transcript_to_scenes(self.scenes, transcript)
-        self.assertEqual([scene["transcript_segment_ids"] for scene in result], [["t1"], ["t1"]])
+        self.assertEqual([scene["transcript_segment_ids"] for scene in result], [[], ["t1"]])
+        self.assertEqual([scene["transcript_text"] for scene in result], ["", "Across the cut"])
+        self.assertTrue(all("transcript_words" not in scene for scene in result))
         self.assertNotIn("transcript_text", self.scenes[0])
 
     def test_touching_boundaries_do_not_duplicate_speech(self):
         transcript = {"segments": [
-            {"segment_id": "t1", "start_time": 1.0, "end_time": 5.0, "text": "First"},
-            {"segment_id": "t2", "start_time": 5.0, "end_time": 7.0, "text": "Second"},
+            {"segment_id": "t1", "start_time": 1.0, "end_time": 5.0, "text": "First",
+             "words": [timed_word("w1", 1.0, 5.0, "First")]},
+            {"segment_id": "t2", "start_time": 5.0, "end_time": 7.0, "text": "Second",
+             "words": [timed_word("w2", 5.0, 7.0, "Second")]},
         ]}
         result = match_transcript_to_scenes(self.scenes, transcript)
         self.assertEqual(result[0]["transcript_segment_ids"], ["t1"])
         self.assertEqual(result[1]["transcript_segment_ids"], ["t2"])
+
+    def test_long_parent_segment_does_not_spread_short_phrase(self):
+        transcript = {"segments": [{"segment_id": "t1", "start_time": 0.0,
+                                    "end_time": 10.0, "text": "All treaties.", "words": [
+                                        timed_word("w1", 6.0, 6.3, "All"),
+                                        timed_word("w2", 6.3, 6.9, " treaties."),
+                                    ]}]}
+        result = match_transcript_to_scenes(self.scenes, transcript)
+        self.assertEqual(result[0]["transcript_text"], "")
+        self.assertEqual(result[1]["transcript_text"], "All treaties.")
+
+    def test_utterance_crossing_cut_is_assigned_once_by_greatest_overlap(self):
+        transcript = {"segments": [{"segment_id": "t1", "words": [
+            timed_word("w1", 4.9, 5.4, "Hello"),
+        ]}]}
+        result = match_transcript_to_scenes(self.scenes, transcript)
+        self.assertEqual([s["transcript_text"] for s in result], ["", "Hello"])
+
+    def test_equal_speech_overlap_has_deterministic_single_assignment(self):
+        transcript = {"segments": [{"segment_id": "t1", "words": [
+            timed_word("w1", 4.5, 5.5, "Hello"),
+        ]}]}
+        result = match_transcript_to_scenes(self.scenes, transcript)
+        self.assertEqual([s["transcript_text"] for s in result], ["Hello", ""])
+
+    def test_zero_duration_word_at_cut_belongs_to_following_scene(self):
+        transcript = {"segments": [{"segment_id": "t1", "words": [
+            timed_word("w1", 5.0, 5.0, "Hello"),
+        ]}]}
+        result = match_transcript_to_scenes(self.scenes, transcript)
+        self.assertEqual([s["transcript_text"] for s in result], ["", "Hello"])
+
+    def test_legacy_transcript_is_rejected_instead_of_duplicated(self):
+        with self.assertRaisesRegex(ValueError, "word timestamps"):
+            match_transcript_to_scenes(self.scenes, {"segments": [
+                {"segment_id": "t1", "start_time": 0, "end_time": 10, "text": "Hello"},
+            ]})
+
+    def test_matching_again_clears_previous_scene_text(self):
+        original = [{**self.scenes[0], "transcript_text": "Old text",
+                     "transcript_segment_ids": ["old"], "transcript_words": []}]
+        transcript = {"segments": [{"segment_id": "t1", "words": [
+            timed_word("w1", 1.0, 2.0, "New text"),
+        ]}]}
+        first = match_transcript_to_scenes(original, transcript)
+        self.assertEqual(match_transcript_to_scenes(first, transcript), first)
+        self.assertEqual(first[0]["transcript_text"], "New text")
+        self.assertNotIn("transcript_words", first[0])
+
+    def test_whole_sentence_uses_total_spoken_time_not_silence_or_word_count(self):
+        transcript = {"segments": [{"segment_id": "t1", "start_time": 0, "end_time": 10,
+                                    "text": "I am still here.", "words": [
+                                        timed_word("w1", 1.0, 1.1, "I"),
+                                        timed_word("w2", 1.1, 1.2, " am"),
+                                        timed_word("w3", 1.2, 1.3, " still"),
+                                        timed_word("w4", 6.0, 6.6, " here."),
+                                    ]}]}
+        result = match_transcript_to_scenes(self.scenes, transcript)
+        self.assertEqual([s["transcript_text"] for s in result], ["", "I am still here."])
 
     def test_silent_scenes_have_empty_transcript(self):
         result = match_transcript_to_scenes(self.scenes, {"segments": []})
@@ -86,25 +168,27 @@ class TranscriptTests(unittest.TestCase):
 
         def segments():
             consumed.append(True)
-            yield SimpleNamespace(start=1.5, end=3.5, text=" Hello ")
-            yield SimpleNamespace(start=4.0, end=5.0, text="   ")
+            yield recognized_segment(1.5, 3.5, " Hello ")
+            yield recognized_segment(4.0, 5.0, "   ")
 
         with patch("faster_whisper.WhisperModel") as model:
             model.return_value.transcribe.return_value = (
                 segments(), SimpleNamespace(language="en", language_probability=0.9, duration=8.0),
             )
             result = transcribe_audio(Path("audio.wav"), model_name="tiny")
+            self.assertTrue(model.return_value.transcribe.call_args.kwargs["word_timestamps"])
         self.assertEqual(consumed, [True])
         self.assertEqual(result["segments"], [{"segment_id": "transcript_0001",
-                                              "start_time": 1.5, "end_time": 3.5, "text": "Hello"}])
+                                              "start_time": 1.5, "end_time": 3.5, "text": "Hello",
+                                              "words": [timed_word("transcript_0001_word_0001", 1.5, 3.5, " Hello ")]}])
 
     def test_model_timestamps_are_clamped_to_audio_duration(self):
         from types import SimpleNamespace
 
         segments = [
-            SimpleNamespace(start=-1, end=2, text="Beginning"),
-            SimpleNamespace(start=8, end=15, text="Ending"),
-            SimpleNamespace(start=20, end=25, text="Outside"),
+            recognized_segment(-1, 2, "Beginning"),
+            recognized_segment(8, 15, "Ending"),
+            recognized_segment(20, 25, "Outside"),
         ]
         with patch("faster_whisper.WhisperModel") as model:
             model.return_value.transcribe.return_value = (
@@ -133,7 +217,8 @@ class PipelineTests(unittest.TestCase):
         self.metadata = {"duration": 10, "frame_rate": 25, "width": 320,
                          "height": 240, "has_audio": True, "video_start_time": 0}
         self.transcript = {"status": "completed", "language": "en", "segments": [
-            {"segment_id": "t1", "start_time": 1, "end_time": 3, "text": "Hello"},
+            {"segment_id": "t1", "start_time": 1, "end_time": 3, "text": "Hello",
+             "words": [timed_word("w1", 1, 3, "Hello")]},
         ]}
         targets = {
             "inspect_video": {"return_value": self.metadata},
@@ -188,6 +273,24 @@ class PipelineTests(unittest.TestCase):
         self.run_pipeline()
         self.run_pipeline(model_name="tiny")
         self.assertEqual(self.mocks["transcribe_audio"].call_count, 2)
+        self.mocks["detect_scenes"].assert_called_once()
+
+    def test_legacy_cache_regenerates_transcription_but_keeps_frames(self):
+        folder = self.run_pipeline()
+        manifest = load_json(folder / "manifest.json")
+        settings = manifest["stages"]["transcription"]["settings"]
+        settings.pop("version")
+        settings.pop("word_timestamps")
+        save_json(folder / "manifest.json", manifest)
+        self.run_pipeline()
+        self.assertEqual(self.mocks["transcribe_audio"].call_count, 2)
+        self.mocks["extract_scene_frames"].assert_called_once()
+
+    def test_changed_vad_setting_regenerates_transcription(self):
+        self.run_pipeline()
+        self.run_pipeline(vad_filter=False)
+        self.assertEqual(self.mocks["transcribe_audio"].call_count, 2)
+        self.assertFalse(self.mocks["transcribe_audio"].call_args.args[-1])
         self.mocks["detect_scenes"].assert_called_once()
 
     def test_missing_frame_rebuilds_scene_outputs(self):

@@ -6,16 +6,18 @@ import os
 from pathlib import Path
 
 LOGGER = logging.getLogger(__name__)
+TRANSCRIPTION_VERSION = 2
 
 
 def transcribe_audio(
     audio: Path, model_name: str = "small", device: str = "cpu",
-    language: str | None = None,
+    language: str | None = None, vad_filter: bool = True,
 ) -> dict:
-    """Transcribe once on the full timeline using Faster-Whisper INT8 inference."""
+    """Transcribe the full audio and retain estimated timing for each word."""
     from faster_whisper import WhisperModel
 
     LOGGER.info("Loading Whisper model '%s' on %s (INT8)", model_name, device)
+    LOGGER.info("Word timestamps enabled; speech filtering (VAD)=%s", vad_filter)
     LOGGER.info("The first run downloads the model; later runs use its local cache")
     try:
         if device == "cuda" and os.name == "nt":
@@ -29,7 +31,8 @@ def transcribe_audio(
                     raise RuntimeError(f"Required GPU library is unavailable: {library}") from error
         model = WhisperModel(model_name, device=device, compute_type="int8")
         segments, info = model.transcribe(
-            str(audio), language=language, beam_size=5, vad_filter=True,
+            str(audio), language=language, beam_size=5,
+            vad_filter=vad_filter, word_timestamps=True,
         )
         result = []
         # Faster-Whisper returns a lazy iterator: recognition happens in this loop.
@@ -37,27 +40,47 @@ def transcribe_audio(
             text = segment.text.strip()
             if not text:
                 continue
-            start = float(segment.start)
-            end = float(segment.end)
-            if not math.isfinite(start) or not math.isfinite(end):
-                raise ValueError("Speech recognition returned a non-finite timestamp.")
-            # Model-estimated boundaries can extend past the actual audio.
-            start = max(0.0, min(start, info.duration))
-            end = max(0.0, min(end, info.duration))
-            if end <= start:
-                LOGGER.warning("Ignoring a transcript segment outside the audio timeline")
+            if not segment.words:
+                raise RuntimeError("Speech recognition returned text without word timestamps.")
+            segment_id = f"transcript_{len(result) + 1:04d}"
+            words = []
+            for word in segment.words:
+                if not word.word.strip():
+                    continue
+                start = float(word.start)
+                end = float(word.end)
+                if not math.isfinite(start) or not math.isfinite(end) or end < start:
+                    raise ValueError("Speech recognition returned an invalid word timestamp.")
+                if end < 0 or start >= info.duration:
+                    LOGGER.warning("Ignoring a word outside the audio timeline")
+                    continue
+                # Keep zero-duration words: assign these using their time point.
+                start = max(0.0, start)
+                end = min(end, info.duration)
+                if start != word.start or end != word.end:
+                    LOGGER.warning("Clamped word boundaries to the audio duration")
+                if end - start > 2.0:
+                    LOGGER.warning("Unusually long word timing at %.2f-%.2fs: %s", start, end, word.word.strip())
+                words.append({
+                    "word_id": f"{segment_id}_word_{len(words) + 1:04d}",
+                    "start_time": start, "end_time": end,
+                    # Preserve leading spaces so punctuation and contractions join correctly.
+                    "text": word.word, "probability": float(word.probability),
+                })
+            if not words:
+                LOGGER.warning("Ignoring a transcript segment with no in-range words")
                 continue
-            if start != segment.start or end != segment.end:
-                LOGGER.warning("Clamped transcript boundaries to the audio duration")
             result.append({
-                "segment_id": f"transcript_{len(result) + 1:04d}",
-                "start_time": start,
-                "end_time": end,
-                "text": text,
+                "segment_id": segment_id,
+                "start_time": min(word["start_time"] for word in words),
+                "end_time": max(word["end_time"] for word in words),
+                "text": "".join(word["text"] for word in words).strip(),
+                "words": words,
             })
-            LOGGER.info("Transcribed through %.1f seconds (%d segments)", end, len(result))
+            LOGGER.info("Transcribed through %.1f seconds (%d segments)", result[-1]["end_time"], len(result))
             LOGGER.debug("Transcript: %s", text)
         return {
+            "transcription_version": TRANSCRIPTION_VERSION,
             "status": "completed", "language": info.language,
             "language_probability": float(info.language_probability),
             "audio_duration": float(info.duration),
@@ -73,17 +96,38 @@ def transcribe_audio(
 
 
 def match_transcript_to_scenes(scenes: list[dict], transcript: dict) -> list[dict]:
-    """Attach overlapping speech; boundary-only contact is not an overlap."""
-    matched = []
-    for scene in scenes:
-        overlapping = [
-            segment for segment in transcript["segments"]
-            if segment["start_time"] < scene["end_time"]
-            and segment["end_time"] > scene["start_time"]
-        ]
-        matched.append({
-            **scene,
-            "transcript_segment_ids": [segment["segment_id"] for segment in overlapping],
-            "transcript_text": " ".join(segment["text"] for segment in overlapping),
-        })
+    """Keep each complete utterance in the scene containing most of its speech."""
+    # Clear old assignments and remove the earlier word-by-word scene output.
+    matched = [{**{key: value for key, value in scene.items() if key != "transcript_words"},
+                "transcript_segment_ids": [], "transcript_text": ""} for scene in scenes]
+    for segment in transcript["segments"]:
+        words = segment.get("words")
+        if not words:
+            raise ValueError("Transcript has no word timestamps. Rerun preprocessing to regenerate it.")
+        best_scene = None
+        best_overlap = 0.0
+        for scene in matched:
+            # Score actual spoken intervals, excluding gaps between words.
+            overlap = sum(max(0.0, min(word["end_time"], scene["end_time"])
+                              - max(word["start_time"], scene["start_time"]))
+                          for word in words)
+            if overlap > best_overlap:
+                best_scene, best_overlap = scene, overlap
+        if best_scene is None:
+            # Some recognized words have zero-duration timestamps.
+            best_points = 0
+            for scene in matched:
+                points = sum(word["start_time"] == word["end_time"]
+                             and scene["start_time"] <= word["start_time"] < scene["end_time"]
+                             for word in words)
+                if points > best_points:
+                    best_scene, best_points = scene, points
+        if best_scene is None:
+            LOGGER.warning("Transcript %s is outside all scenes", segment["segment_id"])
+            continue
+        # Keep the original complete text; timing detail stays in transcript.json.
+        text = segment.get("text", "".join(word["text"] for word in words)).strip()
+        best_scene["transcript_segment_ids"].append(segment["segment_id"])
+        best_scene["transcript_text"] = (best_scene["transcript_text"] + " " + text).strip()
+        LOGGER.debug("Assigned complete transcript %s to %s", segment["segment_id"], best_scene["scene_id"])
     return matched
