@@ -4,3 +4,10 @@ opencv-python==4.13.0.92
 av==16.1.0
 faster-whisper==1.2.1
 imageio-ffmpeg==0.6.0
+
+# Structured frame analysis, image resizing, configuration, and per-video locking.
+openai==3.29.0
+pydantic==2.14.1
+Pillow==12.3.0
+python-dotenv==1.2.4
+filelock==4.1.0

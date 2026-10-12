@@ -6,7 +6,7 @@ This research project is being developed as a diploma thesis. Users will be able
 
 ## Project status
 
-The local preprocessing pipeline is implemented: video registration, hard-cut scene detection, representative frame extraction, audio extraction, local speech transcription, and matching speech to scenes. The frontend, database, visual AI analysis, retrieval, and MCP integration below remain planned.
+The local preprocessing pipeline and structured frame analysis are implemented. Preprocessing registers videos, detects cuts, extracts frames/audio, and transcribes speech. The `process/` stage analyzes optimized frames with GPT-6 Luna through immediate requests or the Batch API. The frontend, database, embeddings, retrieval, and MCP integration below remain planned.
 
 ## GitHub repository description
 
@@ -107,7 +107,7 @@ Support two modes using the same validated result schema:
 
 | Mode | Behavior | Intended use |
 | --- | --- | --- |
-| Immediate | Process a bounded number of requests concurrently and save each completed result | Development and small videos |
+| Immediate | Process requests sequentially and save each result immediately | Development and small videos |
 | Batch | Submit an asynchronous batch, persist its ID, and import results when available | Larger, cost-sensitive ingestion jobs |
 
 OpenAI's Batch API currently offers a 50% discount compared with synchronous requests and a 24-hour processing window for supported requests. Batch outputs must be matched by `custom_id`, because output order can differ from input order. See the [official Batch API documentation](https://developers.openai.com/api/docs/guides/batch).
@@ -121,7 +121,7 @@ Prepare requests with stable IDs
     -> Build segments and embeddings
 ```
 
-The worker does not keep thousands of individual requests waiting in memory. Progress and identifiers are stored in the database so processing can resume after a restart.
+The local implementation streams requests into bounded Batch input files and persists progress and identifiers in JSON. A future worker can move this state into database jobs.
 
 Submitting multiple requests in a batch and including multiple images in one request are separate decisions. Small groups of nearby frames may improve temporal context; evaluate this while preserving frame IDs in the returned observations.
 
@@ -413,4 +413,141 @@ All 37 tests live in one file. They cover JSON persistence, source registration,
 - One representative frame can miss short actions within a scene.
 - Frame-based timestamps assume constant frame rate. Variable-frame-rate footage can drift relative to audio; convert it to constant frame rate before using this baseline for precise timestamp evaluation.
 - Speech recognition quality depends on language, audio quality, and model size. Check representative transcripts manually for the thesis evaluation.
-- The output is local files and JSON. Database ingestion, browser uploads, visual AI descriptions, and retrieval will be added in later phases.
+- The output is local files and JSON. Database ingestion, browser uploads, and retrieval will be added in later phases.
+
+## Structured frame analysis
+
+This second stage reads existing `scenes.json`, frame JPEGs, and `transcript.json`. It sends one optimized frame per request, including the scene's complete timestamped utterances when present. The original frames and preprocessing outputs are preserved.
+
+### Setup and credentials
+
+Install the updated dependencies using the same environment:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Add your key to `.env` in the repository root. For a fresh checkout, copy `.env.example` to `.env` first. Existing environment variables take precedence over `.env` values.
+
+```dotenv
+OPENAI_API_KEY=your_api_key_here
+OPENAI_MODEL=gpt-6-luna
+```
+
+The API project needs billing enabled, available quota, and access to the selected model. No database, web server, GPU, or external image hosting is required for this stage. The script loads the key locally; it is excluded from Git and never included in request files or application logs.
+
+### Run on the preprocessed trailer
+
+Run from the repository root. The original video's contents identify its existing preprocessing directory. You can also pass `data/<video_id>` directly. Use `--data-dir` if preprocessing used a different output root.
+
+```powershell
+# Prepare all frames locally; no key or API requests are needed.
+.\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --dry-run
+
+# Small paid pilot: analyze the first three frames immediately.
+.\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --mode immediate --limit 3
+
+# Submit the remaining frames using the cheaper asynchronous Batch API.
+.\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --mode batch
+
+# Check the saved Batch jobs and import available terminal results.
+.\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --mode collect
+```
+
+Batch mode submits and exits; it does not hold your terminal open for up to 24 hours. Repeat `--mode collect` later. A Batch's output is imported when it completes, fails, expires, or is cancelled; partial successes are preserved. `collect` reads the saved request selection/settings, so it also works if preprocessing files changed after submission.
+
+Running the original Batch command again checks the existing jobs instead of submitting duplicates. After collecting failed items, run `--mode batch` again to retry those items. Completed and refused results are reused. An existing pending job must be collected before switching modes or changing the request selection/settings.
+
+### Simple code structure
+
+```text
+process/
+    __init__.py
+    analyze_frames.py        # CLI, evidence preparation, cache, results, and recovery
+    images.py                # Optimized JPEG copies
+    schema.py                # Pydantic response contract and grounded analysis prompt
+    openai_client.py         # Requests, response validation, usage, and Batch submission
+    test_process.py          # All frame-analysis tests; no paid requests
+.env.example                 # Committed credential template
+.env                         # Your local key; ignored by Git
+```
+
+The pipeline function can also be imported by a future worker. It uses the same request format, response schema, and cache in both execution modes.
+
+### Response contract and evidence
+
+OpenAI [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs) enforce the required fields and reject extra fields. The program validates the response again before saving usable analysis. All fields are required; unknown settings and absent dialogue are `null`, while absent observations use empty arrays.
+
+Illustrative model response:
+
+```json
+{
+  "visual_summary": "A person wearing a backpack stands beside a vehicle on a desert road.",
+  "setting": "Desert roadside",
+  "subjects": ["Person wearing a dark jacket and backpack"],
+  "objects": ["Vehicle", "Backpack"],
+  "visible_actions": ["Standing beside the vehicle"],
+  "visible_text": [],
+  "dialogue_summary": null,
+  "limitations": []
+}
+```
+
+Visual observations must come from the image. Dialogue context may extend beyond the scene and may be spoken off-screen; it cannot identify the pictured speaker or prove that an event is visible. A single image cannot establish a sequence of actions. Schema validity does not guarantee factual accuracy; review representative outputs for the thesis evaluation.
+
+Python attaches the video/scene IDs, source frame path/timestamp, scene interval, original speech text/timestamps, requested/returned model, request settings, schema/prompt versions, response ID, and token usage. Successful records also get deterministic `retrieval_text` containing visual descriptions, salient details, and the complete original dialogue. Embeddings are a later stage; this script does not create vectors or a search index.
+
+### Saved files
+
+```text
+data/<video_id>/analysis/
+    optimized_frames/        # JPEG copies; original frames stay in frames/
+    preview.json             # Local dry-run metadata and response schema
+    manifest.json            # Current selection and persistent Batch jobs
+    results/<request_id>.json # Validated outcomes and attempt/usage history
+    batches/
+        <submission_id>.input.jsonl
+        <submission_id>.output.jsonl
+        <submission_id>.error.jsonl
+    scenes_analysis.json     # Current frame results, retrieval text, and usage summary
+    analysis.log             # Appended progress and diagnostics
+```
+
+`scenes_analysis.json` contains a `frames` array mapped to original scene IDs. Failed, refused, and pending frames have no usable analysis/retrieval text. A limited pilot produces a limited snapshot; a subsequent full run includes all selected frames while reusing cached pilot results.
+
+### Optimization, logging, and recovery
+
+Defaults are `gpt-6-luna`, reasoning `none`, a 768-pixel longest edge, JPEG quality 80, image detail `high`, and a 1,200-token output ceiling. Aspect ratio is preserved and small images are not upscaled. Benchmark 512/768/1024-pixel frames and `none` versus `low` reasoning before choosing thesis settings. File compression reduces upload size; image token usage depends on model-specific processing, resolution, and detail. See the [official vision guide](https://developers.openai.com/api/docs/guides/images-vision).
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `--mode` | `batch` | Submit/check Batch jobs, analyze immediately, or collect saved jobs |
+| `--model` | `.env` value or `gpt-6-luna` | Select a model supporting this request contract |
+| `--reasoning` | `none` | Set effort explicitly instead of Luna's medium default |
+| `--max-edge` | `768` | Longest edge of the API image |
+| `--jpeg-quality` | `80` | JPEG encoding quality, 1-95 |
+| `--detail` | `high` | Model-specific image detail level |
+| `--max-output-tokens` | `1200` | Total output ceiling, including reasoning tokens |
+| `--limit` | All frames | Process the first N frames for a pilot |
+| `--dry-run` | Off | Prepare locally without connecting to OpenAI |
+| `--force` | Off | Re-request cached/refused frames; incurs fresh API usage |
+| `--data-dir` | Repository `data/` | Locate preprocessing output for a video file |
+| `--debug` | Off | Application diagnostics; SDK request logging stays disabled |
+
+Console and file logs report preparation, resolutions, dialogue presence, cache reuse, submissions, Batch counts/status, outcomes, token usage, and estimated cost. Immediate requests have bounded SDK retries; authentication, access, invalid configuration, and quota errors stop further requests. A refusal is stored without repeatedly paying to request it again. Incomplete or invalid responses remain failed; increase the output ceiling or inspect settings before retrying recurring failures.
+
+The cache ID includes image contents, dialogue and timestamps, model, image settings, prompt/schema, and token ceiling. Results are saved atomically. A per-video file lock prevents simultaneous runs from submitting the same work. Batch inputs are streamed into files limited to 1,000 requests and 100 MB each, below the [provider limits](https://developers.openai.com/api/docs/guides/batch). Images use embedded data URLs, so public hosting is unnecessary.
+
+Batch creation disables automatic retries and records a submission marker before sending. If a connection fails after submission, the next run searches existing jobs by that marker. If acceptance cannot be confirmed, it stops to avoid a duplicate charge. To recover manually, check the OpenAI Batch dashboard: set the matching job's `batch_id` in `analysis/manifest.json` if it exists, or set its `status` back to `prepared` only after confirming no job was accepted. Keep the `submission_id` and input file references intact.
+
+Cost estimates use GPT-6 Luna rates verified on October 12, 2026: standard input $0.10, cached input $0.01, cache writes $0.125, and output $0.50 per million tokens; Batch is half the standard rates. Reasoning tokens are already included in reported output usage. The summary totals recorded attempts for the currently selected request IDs, including known usage from failed responses. Older configurations remain on disk but are excluded from that snapshot. Missing usage or another model's rates are marked as unpriced. Estimates exclude regional premiums, uncertain/lost responses, and later embedding charges; use the billing dashboard for actual totals. See [Luna pricing](https://developers.openai.com/api/docs/models/gpt-6-luna).
+
+Exit codes: `0` for a successful dry run, completed analysis, or pending submission; `2` for a snapshot containing failed/refused frames; `1` for a fatal error; `130` for interruption.
+
+### Tests
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest preprocessing.test_preprocessing process.test_process -v
+```
+
+Frame-analysis tests use real temporary JPEG/JSON files and mocked provider responses. They cover image sizing, source preservation, dialogue attribution, strict output validation, refusals/incomplete responses, cache invalidation, usage accounting, retries, Batch file limits, out-of-order imports, expired partial jobs, submission recovery, and concurrency protection. They never require a key, paid request, or GPU.
