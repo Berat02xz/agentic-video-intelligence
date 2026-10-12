@@ -56,20 +56,18 @@ function stopPreview(releaseSource = false) {
       preview.player.load();
     }
   }
-  if (preview.active) {
-    preview.active.play.textContent = "Play scene";
-    preview.active.play.setAttribute("aria-pressed", "false");
-    preview.active.audio.textContent = "Audio off";
-    preview.active.audio.setAttribute("aria-pressed", "false");
-  }
   preview.active = null;
 }
 
 function checkPreviewEnd() {
+  cancelAnimationFrame(preview.tick);
+  preview.tick = null;
   const active = preview.active;
   if (!active) return;
-  if (preview.player.currentTime >= active.end || preview.player.ended) {
-    stopPreview();
+  // Loop only this scene's interval, not the entire source video.
+  if (!preview.player.seeking && (preview.player.currentTime >= active.end || preview.player.ended)) {
+    preview.player.currentTime = active.start;
+    playPreview(active);
     return;
   }
   preview.tick = requestAnimationFrame(checkPreviewEnd);
@@ -79,12 +77,12 @@ function previewPlayer() {
   if (preview.player) return preview.player;
   const player = element("video", "", "scene-video");
   player.preload = "none";
-  player.muted = true;
+  player.muted = false;
   player.playsInline = true;
   player.setAttribute("aria-label", "Scene video preview");
-  player.addEventListener("ended", () => stopPreview());
+  player.addEventListener("ended", checkPreviewEnd);
   player.addEventListener("timeupdate", () => {
-    if (preview.active && player.currentTime >= preview.active.end) stopPreview();
+    if (preview.active && player.currentTime >= preview.active.end) checkPreviewEnd();
   });
   player.addEventListener("loadedmetadata", () => {
     const active = preview.active;
@@ -107,7 +105,7 @@ function previewPlayer() {
   return player;
 }
 
-function playPreview(context, { pinned = false, audible = false } = {}) {
+function playPreview(context) {
   const player = previewPlayer();
   if (preview.active !== context) {
     stopPreview();
@@ -118,21 +116,21 @@ function playPreview(context, { pinned = false, audible = false } = {}) {
     player.currentTime = context.start;
     context.note.textContent = "";
   }
-  context.pinned = pinned;
-  player.muted = !audible;
-  context.play.textContent = pinned ? "Stop scene" : "Play scene";
-  context.play.setAttribute("aria-pressed", String(pinned));
-  context.audio.textContent = audible ? "Audio on" : "Audio off";
-  context.audio.setAttribute("aria-pressed", String(audible));
+  player.muted = false;
   const serial = ++preview.serial;
-  // Call directly from the button event so audible playback has a user gesture.
   player.play().then(() => {
     if (serial !== preview.serial) return;
+    context.note.textContent = "";
     cancelAnimationFrame(preview.tick);
     checkPreviewEnd();
   }).catch(error => {
     if (serial !== preview.serial || error.name === "AbortError") return;
-    context.note.textContent = "Playback could not start. Click Play scene, or check the video format.";
+    if (error.name === "NotAllowedError") {
+      // Hover is not a browser user gesture; retry on the next click or keypress.
+      context.note.textContent = "Click anywhere on the page to allow hover playback with audio.";
+      return;
+    }
+    context.note.textContent = "Playback could not start. Check the video format.";
     stopPreview();
   });
 }
@@ -141,42 +139,24 @@ function frameMedia(image, source) {
   const container = element("div", "", "frame-media");
   const viewport = element("div", "", "frame-viewport");
   viewport.append(image);
-  const controls = element("div", "", "preview-controls");
-  const play = element("button", "Play scene");
-  const audio = element("button", "Audio off");
-  for (const button of [play, audio]) {
-    button.type = "button";
-    button.setAttribute("aria-pressed", "false");
-  }
-  audio.setAttribute("aria-label", "Toggle scene audio");
-  const note = element("span", "", "preview-note");
+  const note = element("p", "", "preview-note");
   note.setAttribute("role", "status");
   const selected = state.videos.find(video => video.video_id === state.videoId);
   const url = dataUrl(selected?.source_path);
   const start = source.scene_start_time;
   const end = source.scene_end_time;
   const valid = Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > start;
-  play.disabled = audio.disabled = !url || !valid;
   if (!url) note.textContent = "Original video unavailable.";
   else if (!valid) note.textContent = "Scene timestamps unavailable.";
-  const context = { viewport, play, audio, note, url, start, end, pinned: false };
+  const context = { viewport, note, url, start, end };
   container.addEventListener("pointerenter", event => {
-    if (event.pointerType === "touch" || play.disabled || preview.active?.pinned) return;
+    if (event.pointerType === "touch" || !url || !valid) return;
     playPreview(context);
   });
   container.addEventListener("pointerleave", () => {
-    if (preview.active === context && !context.pinned) stopPreview();
+    if (preview.active === context) stopPreview();
   });
-  play.addEventListener("click", () => {
-    if (preview.active === context && context.pinned) stopPreview();
-    else playPreview(context, { pinned: true, audible: preview.active === context && !preview.player.muted });
-  });
-  audio.addEventListener("click", () => {
-    const audible = preview.active !== context || preview.player.muted;
-    playPreview(context, { pinned: true, audible });
-  });
-  controls.append(play, audio, note);
-  container.append(viewport, controls);
+  container.append(viewport, note);
   return container;
 }
 
@@ -483,6 +463,11 @@ ui.reset.addEventListener("click", () => {
   render();
 });
 loadVideos();
+function retryPreview() {
+  if (preview.active && preview.player.paused) playPreview(preview.active);
+}
+document.addEventListener("click", retryPreview);
+document.addEventListener("keydown", retryPreview);
 window.addEventListener("pagehide", () => stopPreview(true));
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) stopPreview();
