@@ -8,6 +8,7 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from .serve import ViewerHandler
 
@@ -95,6 +96,34 @@ class ViewerTests(unittest.TestCase):
         folder.mkdir()
         (folder / "manifest.json").write_text('{"source_path": "../.env"}', encoding="utf-8")
         self.assertEqual(self.request("/data/invalid/source.mp4")[0], 404)
+
+
+    def test_compiled_ui_and_assets_are_served(self):
+        with TemporaryDirectory() as temporary:
+            bundle = Path(temporary).resolve()
+            (bundle / "assets").mkdir()
+            (bundle / "index.html").write_text('<div id="root"></div>', encoding="utf-8")
+            (bundle / "assets" / "app.js").write_text("console.log('fixture')", encoding="utf-8")
+            with patch("postprocess.serve.UI_DIR", bundle):
+                status, headers, body = self.request("/")
+                self.assertEqual(status, 200)
+                self.assertIn("text/html", headers["Content-Type"])
+                self.assertIn(b'id="root"', body)
+                status, headers, _ = self.request("/assets/app.js")
+                self.assertEqual(status, 200)
+                self.assertIn("text/javascript", headers["Content-Type"])
+                for path in ["/assets/../index.html", "/assets/%2e%2e/index.html",
+                             "/assets/.env", "/src/App.tsx", "/node_modules/react/index.js",
+                             "/assets/../../.env", "/assets/missing.js"]:
+                    with self.subTest(path=path):
+                        self.assertEqual(self.request(path)[0], 404)
+
+    def test_missing_ui_bundle_explains_the_build_step(self):
+        with TemporaryDirectory() as temporary, patch("postprocess.serve.UI_DIR", Path(temporary)):
+            status, _, body = self.request("/")
+            self.assertEqual(status, 503)
+            self.assertIn(b"npm run build", body)
+            self.assertEqual(self.request("/api/videos")[0], 200)
 
 
 if __name__ == "__main__":

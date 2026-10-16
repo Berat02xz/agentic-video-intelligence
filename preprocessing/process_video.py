@@ -13,7 +13,10 @@ from filelock import FileLock, Timeout
 from .faces import FaceSettings, attach_faces, process_faces
 from .scenes import detect_scenes, extract_scene_frames
 from .storage import file_hash, load_json, register_video, save_json
-from .transcription import TRANSCRIPTION_VERSION, match_transcript_to_scenes, transcribe_audio
+from .transcription import (
+    DEFAULT_VAD_THRESHOLD, TRANSCRIPTION_VERSION, match_transcript_to_scenes,
+    transcribe_audio, validate_vad_threshold,
+)
 from .video import extract_audio, inspect_video
 
 LOGGER = logging.getLogger(__name__)
@@ -26,6 +29,7 @@ def process_video(
     threshold: float = 27.0, min_scene_seconds: float = 0.6,
     model_name: str = "small", device: str = "cpu", language: str | None = None,
     skip_transcription: bool = False, force: bool = False, vad_filter: bool = True,
+    vad_threshold: float = DEFAULT_VAD_THRESHOLD,
     skip_faces: bool = False, face_settings: FaceSettings | None = None,
 ) -> Path:
     """Process a local file and return its output directory, resuming saved stages."""
@@ -40,6 +44,7 @@ def process_video(
         raise ValueError("Minimum scene duration must be a positive finite number.")
     if device not in {"cpu", "cuda"}:
         raise ValueError("Device must be 'cpu' or 'cuda'.")
+    validate_vad_threshold(vad_threshold)
     face_settings = face_settings or FaceSettings()
     face_settings.validate()
 
@@ -162,13 +167,15 @@ def process_video(
                 LOGGER.info("Skipping transcription: %s", reason)
             else:
                 def prepare_transcript():
-                    result = transcribe_audio(folder / "audio.wav", model_name, device, language, vad_filter)
+                    result = transcribe_audio(folder / "audio.wav", model_name, device, language,
+                                              vad_filter, vad_threshold)
                     save_json(folder / "transcript.json", result)
                     return result, ["transcript.json"], "transcript.json"
 
                 transcript = run_stage("transcription", {
                     "model": model_name, "device": device, "language": language,
                     "compute_type": "int8", "vad_filter": vad_filter, "beam_size": 5,
+                    "vad_parameters": {"threshold": vad_threshold} if vad_filter else None,
                     "word_timestamps": True, "version": TRANSCRIPTION_VERSION,
                 }, prepare_transcript)
 
@@ -216,6 +223,8 @@ def main() -> int:
     parser.add_argument("--face-match-similarity", type=float, default=0.35, help="Cosine similarity for an accepted match (not a confidence percentage)")
     parser.add_argument("--face-new-similarity", type=float, default=0.30, help="Maximum similarity for creating a new character")
     parser.add_argument("--no-vad", action="store_true", help="Disable speech filtering to investigate missed speech")
+    parser.add_argument("--vad-threshold", type=float, default=DEFAULT_VAD_THRESHOLD,
+                        help="Speech detection threshold between 0 and 1; lower retains more audio (default: 0.35)")
     parser.add_argument("--force", action="store_true", help="Rebuild all stages")
     parser.add_argument("--debug", action="store_true", help="Include diagnostic details and tracebacks")
     args = parser.parse_args()
@@ -232,6 +241,7 @@ def main() -> int:
             min_scene_seconds=args.min_scene_seconds, model_name=args.model,
             device=args.device, language=args.language,
             skip_transcription=args.skip_transcription, force=args.force, vad_filter=not args.no_vad,
+            vad_threshold=args.vad_threshold,
             skip_faces=args.skip_faces, face_settings=FaceSettings(
                 detection_score=args.face_detection_score,
                 min_face_size=args.face_min_size, min_sharpness=args.face_min_sharpness,

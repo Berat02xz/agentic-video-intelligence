@@ -7,17 +7,28 @@ from pathlib import Path
 
 LOGGER = logging.getLogger(__name__)
 TRANSCRIPTION_VERSION = 2
+DEFAULT_VAD_THRESHOLD = 0.35
+
+
+def validate_vad_threshold(value: float) -> None:
+    """Reject unusable speech thresholds before loading a model or writing outputs."""
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or not 0 < value < 1):
+        raise ValueError("VAD threshold must be a finite number between 0 and 1 (exclusive).")
 
 
 def transcribe_audio(
     audio: Path, model_name: str = "small", device: str = "cpu",
     language: str | None = None, vad_filter: bool = True,
+    vad_threshold: float = DEFAULT_VAD_THRESHOLD,
 ) -> dict:
     """Transcribe the full audio and retain estimated timing for each word."""
+    validate_vad_threshold(vad_threshold)
     from faster_whisper import WhisperModel
 
+    vad_parameters = {"threshold": vad_threshold} if vad_filter else None
     LOGGER.info("Loading Whisper model '%s' on %s (INT8)", model_name, device)
-    LOGGER.info("Word timestamps enabled; speech filtering (VAD)=%s", vad_filter)
+    LOGGER.info("Word timestamps enabled; speech filtering (VAD)=%s, parameters=%s", vad_filter, vad_parameters)
     LOGGER.info("The first run downloads the model; later runs use its local cache")
     try:
         if device == "cuda" and os.name == "nt":
@@ -32,7 +43,7 @@ def transcribe_audio(
         model = WhisperModel(model_name, device=device, compute_type="int8")
         segments, info = model.transcribe(
             str(audio), language=language, beam_size=5,
-            vad_filter=vad_filter, word_timestamps=True,
+            vad_filter=vad_filter, vad_parameters=vad_parameters, word_timestamps=True,
         )
         result = []
         # Faster-Whisper returns a lazy iterator: recognition happens in this loop.
@@ -84,6 +95,7 @@ def transcribe_audio(
             "status": "completed", "language": info.language,
             "language_probability": float(info.language_probability),
             "audio_duration": float(info.duration),
+            "vad_filter": vad_filter, "vad_parameters": vad_parameters,
             "segments": result,
         }
     except RuntimeError as error:

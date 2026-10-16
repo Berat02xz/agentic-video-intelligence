@@ -184,6 +184,8 @@ class TranscriptTests(unittest.TestCase):
             )
             result = transcribe_audio(Path("audio.wav"), model_name="tiny")
             self.assertTrue(model.return_value.transcribe.call_args.kwargs["word_timestamps"])
+            self.assertEqual(model.return_value.transcribe.call_args.kwargs["vad_parameters"], {"threshold": .35})
+            self.assertEqual(result["vad_parameters"], {"threshold": .35})
         self.assertEqual(consumed, [True])
         self.assertEqual(result["segments"], [{"segment_id": "transcript_0001",
                                               "start_time": 1.5, "end_time": 3.5, "text": "Hello",
@@ -203,6 +205,28 @@ class TranscriptTests(unittest.TestCase):
             )
             result = transcribe_audio(Path("audio.wav"), model_name="tiny")
         self.assertEqual([(s["start_time"], s["end_time"]) for s in result["segments"]], [(0, 2), (8, 10)])
+
+    def test_custom_vad_threshold_and_disabled_filter_are_forwarded(self):
+        from types import SimpleNamespace
+
+        with patch("faster_whisper.WhisperModel") as model:
+            model.return_value.transcribe.side_effect = lambda *args, **kwargs: (
+                iter([]), SimpleNamespace(language="en", language_probability=1.0, duration=10.0),
+            )
+            transcribe_audio(Path("audio.wav"), vad_threshold=.25)
+            self.assertEqual(model.return_value.transcribe.call_args.kwargs["vad_parameters"], {"threshold": .25})
+            result = transcribe_audio(Path("audio.wav"), vad_filter=False)
+            options = model.return_value.transcribe.call_args.kwargs
+            self.assertFalse(options["vad_filter"])
+            self.assertIsNone(options["vad_parameters"])
+            self.assertIsNone(result["vad_parameters"])
+
+    def test_invalid_vad_threshold_is_rejected_before_model_loading(self):
+        with patch("faster_whisper.WhisperModel") as model:
+            for threshold in (0, 1, -.1, float("nan"), float("inf"), True, "0.35"):
+                with self.subTest(threshold=threshold), self.assertRaisesRegex(ValueError, "VAD threshold"):
+                    transcribe_audio(Path("audio.wav"), vad_threshold=threshold)
+            model.assert_not_called()
 
     @unittest.skipUnless(os.name == "nt", "Windows GPU library check")
     def test_missing_gpu_libraries_give_actionable_error(self):
@@ -327,8 +351,19 @@ class PipelineTests(unittest.TestCase):
         self.run_pipeline()
         self.run_pipeline(vad_filter=False)
         self.assertEqual(self.mocks["transcribe_audio"].call_count, 2)
-        self.assertFalse(self.mocks["transcribe_audio"].call_args.args[-1])
+        self.assertFalse(self.mocks["transcribe_audio"].call_args.args[4])
         self.mocks["detect_scenes"].assert_called_once()
+
+    def test_changed_vad_threshold_retranscribes_and_then_reuses_cache(self):
+        self.run_pipeline()
+        folder = self.run_pipeline(vad_threshold=.25)
+        self.run_pipeline(vad_threshold=.25)
+        self.assertEqual(self.mocks["transcribe_audio"].call_count, 2)
+        self.assertEqual(self.mocks["transcribe_audio"].call_args.args[5], .25)
+        settings = load_json(folder / "manifest.json")["stages"]["transcription"]["settings"]
+        self.assertEqual(settings["vad_parameters"], {"threshold": .25})
+        self.mocks["detect_scenes"].assert_called_once()
+        self.mocks["extract_audio"].assert_called_once()
 
     def test_missing_frame_rebuilds_scene_outputs(self):
         folder = self.run_pipeline()

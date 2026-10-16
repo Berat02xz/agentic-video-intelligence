@@ -1,4 +1,4 @@
-"""Serve the debug viewer: python -m postprocess.serve (no extra dependencies)."""
+"""Serve the compiled shadcn viewer: python -m postprocess.serve."""
 
 import argparse
 import json
@@ -14,8 +14,9 @@ from urllib.parse import unquote, urlsplit
 LOGGER = logging.getLogger(__name__)
 VIEWER_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA = VIEWER_DIR.parent / "data"
-STATIC_FILES = {"/": ("index.html", "text/html"), "/index.html": ("index.html", "text/html"),
-                "/viewer.js": ("viewer.js", "text/javascript"), "/style.css": ("style.css", "text/css")}
+UI_DIR = VIEWER_DIR / "ui" / "dist"
+ASSET_TYPES = {".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2",
+               ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg"}
 VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm",
                ".mov": "video/quicktime", ".mkv": "video/x-matroska", ".avi": "video/x-msvideo",
                ".ogv": "video/ogg", ".ogg": "video/ogg"}
@@ -63,23 +64,40 @@ class ViewerHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = unquote(urlsplit(self.path).path)
         try:
-            if path in STATIC_FILES:
-                filename, content_type = STATIC_FILES[path]
-                self.send_file(VIEWER_DIR / filename, content_type)
+            if path in {"/", "/index.html"} or path.startswith("/assets/"):
+                self.send_ui_file(path)
             elif path == "/api/videos":
                 self.send_json({"videos": self.list_videos()})
             elif path.startswith("/data/"):
                 self.send_video_file(path)
             else:
                 self.send_error(404, "File not available in the debug viewer")
-        except (BrokenPipeError, ConnectionResetError):
-            pass  # Filtering/reloading can cancel an in-flight image request.
+        except ConnectionError:
+            pass  # Seeking/reloading can cancel media requests, including WinError 10053.
         except (OSError, ValueError, KeyError, TypeError):
             LOGGER.exception("Could not serve %s", path)
             self.send_error(500, "Could not read saved video data")
 
     def do_HEAD(self):
         self.do_GET()  # Same headers as GET, without streaming the response body.
+
+    def send_ui_file(self, path: str):
+        """Expose compiled assets only, never frontend sources or node_modules."""
+        root = UI_DIR.resolve()
+        if path in {"/", "/index.html"}:
+            if not (root / "index.html").is_file():
+                self.send_error(503, "Build the viewer first: cd postprocess/ui then npm ci then npm run build")
+                return
+            target, content_type = root / "index.html", "text/html"
+        else:
+            parts = path.lstrip("/").split("/")
+            target = root.joinpath(*parts).resolve()
+            content_type = ASSET_TYPES.get(target.suffix.lower())
+            if (any(part in {"", ".", ".."} or "\\" in part or ":" in part for part in parts)
+                    or not target.is_relative_to(root / "assets") or not content_type):
+                self.send_error(404)
+                return
+        self.send_file(target, content_type)
 
     def list_videos(self) -> list[dict]:
         """List snapshots automatically, so no video hash needs to be copied by hand."""

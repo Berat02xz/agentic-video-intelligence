@@ -290,7 +290,7 @@ No OpenAI API key is needed for preprocessing. Speech recognition runs locally u
 
 This command copies the video into local storage. It is the registration step that the future upload API will reuse; there is no web upload endpoint yet.
 
-The default transcription settings are the multilingual `small` model, CPU execution, INT8 computation, and automatic language detection. For a quicker first check, use `--model tiny`. English-only models such as `tiny.en` are optional; use multilingual models for Macedonian, Albanian, or other languages.
+The default transcription settings are the multilingual `small` model, CPU execution, INT8 computation, automatic language detection, and VAD enabled at a speech threshold of `0.35`. For a quicker first check, use `--model tiny`. English-only models such as `tiny.en` are optional; use multilingual models for Macedonian, Albanian, or other languages.
 
 ```powershell
 # A faster initial check with explicit English recognition.
@@ -412,7 +412,9 @@ Interrupted runs preserve IDs and reuse completed face work. Changing face setti
 
 Defaults use a 640-by-640 detection input with confidence at least 0.6 and compare aligned embeddings from original-resolution frames. Matching requires a source-frame face side of at least 40 pixels and aligned grayscale Laplacian variance of at least 20; creating or updating a reference requires at least 60 pixels and variance 60, plus sufficiently balanced eye/nose landmarks. A best similarity of at least 0.35, with at least 0.08 separation from the next character, accepts a match; at most 0.30 permits a new character if reference quality is sufficient. Cosine similarity is an embedding score, not a confidence percentage. These are starting heuristics, not calibrated accuracy guarantees. Scores from the old SFace model cannot be reused as ArcFace thresholds. Profiles, lighting, occlusion, and appearance changes can cause missed faces, duplicate groups, or incorrect matches. A single midpoint frame also cannot enumerate everyone who appears throughout a scene. Evaluate a labeled sample for the thesis before treating character occurrence counts as complete.
 
-Transcription settings include the result version and word-timestamp mode. Existing results from the earlier segment-only implementation automatically trigger new transcription on the next normal run, while reusing frames and audio. Legacy transcripts without word timestamps are rejected by the matching function instead of spreading whole segments across scenes.
+Transcription settings include the result version, word-timestamp mode, and explicit VAD parameters. Changing the VAD threshold or using an older cache without explicit VAD parameters automatically triggers new transcription on the next normal run, while reusing frames and audio. Legacy transcripts without word timestamps are rejected by the matching function instead of spreading whole segments across scenes.
+
+Use `--vad-threshold 0.35` to set speech sensitivity explicitly; lower thresholds retain more candidate speech and may also admit music or noise. `transcript.json` and the manifest record the applied VAD settings. Recognition is independent of visual scene cuts, so utterances can still span pauses and multiple cuts.
 
 Use `--no-vad` to disable speech filtering while investigating missed dialogue. To compare runs without replacing your default outputs, supply a separate `--output-dir`, for example `--output-dir data/comparison-no-vad`. Disabling filtering can also admit music/noise and produce incorrect text; compare against the audio before choosing a default.
 
@@ -434,6 +436,7 @@ Videos without audio finish successfully with transcription marked as skipped. `
 | `--face-match-similarity` | `0.35` | Minimum accepted cosine similarity |
 | `--face-new-similarity` | `0.30` | Maximum similarity for creating a new character |
 | `--no-vad` | Off | Disable speech filtering to investigate missed dialogue |
+| `--vad-threshold` | `0.35` | Speech detection threshold between 0 and 1; lower retains more candidate speech |
 | `--force` | Off | Rebuild processing outputs |
 | `--debug` | Off | More detailed logs and tracebacks |
 
@@ -605,34 +608,61 @@ Exit codes: `0` for a successful dry run, completed analysis, or pending submiss
 
 Frame-analysis tests use real temporary JPEG/JSON files and mocked provider responses. They cover image sizing, source preservation, dialogue attribution, strict output validation, refusals/incomplete responses, cache invalidation, usage accounting, retries, Batch file limits, out-of-order imports, expired partial jobs, submission recovery, and concurrency protection. They never require a key, paid request, or GPU.
 
-## Local debug viewer
+## Local scene workspace
 
-`postprocess/` contains a small vanilla HTML/CSS/JavaScript viewer for existing results. Start it from the repository root:
+`postprocess/` contains a React/TypeScript viewer built with official shadcn/ui components and Tailwind. It reads existing local results; opening the viewer makes no paid API requests.
+
+Build the frontend once (Node.js 22.12+ or 24 LTS), then start the Python server from the repository root:
 
 ```powershell
+cd postprocess/ui
+npm ci
+npm run build
+cd ../..
 .\.venv\Scripts\python.exe -m postprocess.serve
 ```
 
-Open [http://127.0.0.1:8000](http://127.0.0.1:8000) and keep the terminal running. Stop with `Ctrl+C`. Use `--port 8001` if port 8000 is occupied, or `--data-dir data/comparison` to inspect another output root. No extra dependencies, build step, API key, or paid requests are needed.
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Keep the terminal running; stop with `Ctrl+C`. Rebuild after changing frontend code. Node is only required to build or develop the frontend; the Python server serves the compiled files. Use `--port 8001` if needed, or `--data-dir data/comparison` to inspect another output root. A missing frontend build produces a helpful build instruction instead of a blank page.
 
-The video selector discovers `data/<video_id>/analysis/scenes_analysis.json` files automatically. Browse all frames, choose a character from the dropdown or reference thumbnails, search descriptions/transcripts/IDs, and filter by request status. Character filtering includes both preprocessing assignments saved in each result and model-described characters. Unidentified people can be filtered separately; scene-local `face_01` IDs are never treated as global character IDs.
+The workspace keeps a single video player visible beside a scrollable scene list. Clicking a scene or using Previous/Next seeks the actual source video. The timeline seeks continuously while dragging, and ordinary playback updates the selected scene and its evidence. **Preview on scroll** seeks to the visible scene near the list's reading position; turn it off to browse without changing playback. **Show current scene** brings the playing scene back into the list, clearing filters if necessary. Thumbnails are still images, so browsing 98 scenes does not create 98 video players.
 
-Cards show scene/frame timestamps, the original assigned transcript with its speech interval, and character appearance, expression, apparent emotion, and actions. Switch between labeled optimized images and original frames. Expand scene details for objects, visible text, limitations, and local matching scores, or expand raw JSON to inspect the full saved record. Reload data after processing produces another snapshot. Counts describe the frames in that snapshot; a limited analysis run only displays its selected frames. Reference thumbnails come from the current `characters.json` bank.
+Switch **Video / Frame** to inspect the original representative image with face rectangles. Green boxes indicate assigned character IDs; amber boxes indicate unidentified detections. Coordinates come from the original image and account for resizing and letterboxing. Click a labeled box to filter scenes for that character (or unidentified people). Face boxes appear on saved frames, where the detections are valid; they are not live face tracking on the moving video. Frame mode pauses the video and its audio.
 
-Hover over a frame to loop its scene with audio. Leaving the preview stops it and restores the frame image. Browsers may block audible autoplay until you click anywhere on the page or press a key; the viewer retries the hovered scene on that interaction. Playback loops between the saved scene start and end times, rather than following the transcript's potentially longer interval. Only one scene plays at a time, and filtering, changing videos, or hiding the page stops playback. There are no separate playback buttons.
+The sidebar discovers videos and character references automatically. Search descriptions, dialogue, scene IDs, and character IDs, or filter to dialogue, people, or unidentified people. Category counts respect the other active filters. Settings include analysis status, compact scene rows, face boxes, autoplay, and scrolling previews. Theme and display preferences persist locally. Press `/` to search; standard shadcn keyboard navigation works for tabs, menus, and the timeline.
 
-Playback uses the registered `source.mp4` (or other source container) already inside the video's output folder. The server supports byte-range requests for seeking; one shared player loads video only on interaction. If the source is missing, playback is disabled. Browser codec support still applies: MP4 with H.264 video and AAC audio is the most practical input for this viewer; an unsupported container or codec produces a playback message. No clips are generated, and the source video and analysis remain unchanged.
+Scene evidence includes visual descriptions, assigned timestamped dialogue, character appearance/expression/emotion/actions, objects, visible text, local face-match scores, and raw scene JSON. On narrower screens, scene details open in a sheet and the character sidebar collapses. Dialogue can cross a scene boundary and does not identify a visible speaker. The single player includes play/pause, audio, speed, previous/next scene, scene looping, and fullscreen. Autoplay starts muted to meet browser policies; enable audio in the player. Reduced-motion preferences disable autoplay initially.
+
+Playback uses the registered source inside `data/<video_id>/` and byte-range seeking. Missing sources still allow frame and evidence inspection. Browser codec support applies; H.264/AAC MP4 is a practical input. The viewer does not generate clips or modify saved videos, detections, transcripts, or analysis.
 
 ```text
 postprocess/
     __init__.py
-    serve.py          # Local server and automatic discovery of saved analysis
-    index.html        # Viewer controls and layout
-    style.css         # Small responsive stylesheet
-    viewer.js         # Load JSON, filter records, and render readable evidence
-    test_postprocess.py # HTTP seeking and restricted file access checks
+    serve.py                 # Local HTTP server, discovery, assets, video seeking
+    test_postprocess.py      # All Python viewer tests
+    ui/
+        package.json         # Build, dev, and test commands
+        components.json      # shadcn configuration
+        src/
+            App.tsx          # Workspace, sidebar, filters, scroll navigation
+            index.css        # Theme and responsive composition
+            main.tsx         # React entry point
+            lib/             # Saved data types, timing, face geometry
+            components/      # Player, face frame, scene evidence
+                ui/          # Official shadcn components
+            hooks/           # shadcn responsive sidebar hook
+            viewer.test.tsx  # All frontend interaction tests
+        dist/                # Generated by npm run build; ignored by Git
 ```
 
-Run the viewer's HTTP checks with `.\.venv\Scripts\python.exe -m unittest postprocess.test_postprocess`.
+Run the server and frontend checks:
 
-The server binds to localhost and only serves these viewer assets, analysis snapshots, character metadata, frame/reference JPEGs, and the registered source video. It does not expose the repository root or `.env`, modify outputs, or trigger processing. React, search indexing, chatbot retrieval, and MCP integration remain later work.
+```powershell
+.\.venv\Scripts\python.exe -m unittest postprocess.test_postprocess -v
+cd postprocess/ui
+npm test
+npm run build
+```
+
+The Python tests cover media byte ranges, source discovery, asset serving, missing builds, and restricted file access. Frontend tests cover real element seeking, scroll previews and their switch, playback selection, looping, frame mode, face geometry, filtering, and error handling. These DOM tests do not decode media or replace a visual browser review.
+
+For UI development, run `npm run dev` inside `postprocess/ui` while the Python server is running on port 8000. Vite serves the frontend with live reload and proxies `/api` and `/data` locally. The normal viewer only needs the Python server after a build. The server binds to localhost and exposes compiled UI assets, analysis snapshots, character metadata, JPEGs, and registered source videos. It does not expose frontend source files, the repository root, or `.env`. Chatbot retrieval and MCP integration remain later work.

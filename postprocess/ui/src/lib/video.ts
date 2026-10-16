@@ -1,0 +1,150 @@
+/** Saved pipeline data and media geometry, independent of React and the browser. */
+export interface Face {
+  face_id: string
+  character_id: string | null
+  bbox: [number, number, number, number]
+  match_status?: string
+  similarity?: number | null
+  quality_reason?: string
+}
+
+export interface Person {
+  face_id: string | null
+  character_id: string | null
+  appearance: string
+  facial_expression: string | null
+  apparent_emotion: string | null
+  actions: string[]
+}
+
+export interface Dialogue {
+  segment_id: string
+  start_time: number
+  end_time: number
+  text: string
+}
+
+export interface Scene {
+  status: string
+  error?: string
+  source: {
+    scene_id: string
+    scene_start_time: number
+    scene_end_time: number
+    frame_timestamp: number
+    frame_path: string
+    faces: Face[]
+    dialogue_context: Dialogue[]
+  }
+  image?: { path: string; width: number; height: number }
+  analysis?: {
+    visual_summary: string
+    setting: string | null
+    characters: Person[]
+    subjects: string[]
+    objects: string[]
+    visible_actions: string[]
+    visible_text: string[]
+    dialogue_summary: string | null
+    limitations: string[]
+  }
+}
+
+export interface Video {
+  video_id: string
+  title: string
+  source_path: string | null
+  has_characters: boolean
+}
+
+export interface Snapshot {
+  frames: Scene[]
+  updated_at?: string
+  summary?: { completed?: number; failed?: number; known_estimated_cost_usd?: number }
+}
+
+export interface Registry {
+  characters: { character_id: string; reference_path: string }[]
+}
+
+export function mediaUrl(videoId: string, path: string | null | undefined): string | undefined {
+  if (!path || /[:\\]/.test(path)) return undefined
+  const parts = path.split("/")
+  if (parts.some(part => !part || part === "." || part === "..")) return undefined
+  return `/data/${encodeURIComponent(videoId)}/${parts.map(encodeURIComponent).join("/")}`
+}
+
+export function prepareScenes(snapshot: Snapshot): Scene[] {
+  if (!Array.isArray(snapshot.frames)) throw new Error("The saved analysis has no scenes.")
+  const ids = new Set<string>()
+  for (const scene of snapshot.frames) {
+    const source = scene?.source
+    if (!source || typeof source.scene_id !== "string" || ids.has(source.scene_id)
+      || !Number.isFinite(source.scene_start_time) || !Number.isFinite(source.scene_end_time)
+      || source.scene_start_time < 0 || source.scene_end_time <= source.scene_start_time) {
+      throw new Error("Saved scenes contain missing, duplicate, or invalid timing information.")
+    }
+    ids.add(source.scene_id)
+    source.faces ??= []
+    source.dialogue_context ??= []
+  }
+  return [...snapshot.frames].sort((a, b) => a.source.scene_start_time - b.source.scene_start_time)
+}
+
+export function sceneAtTime(scenes: Scene[], time: number): Scene | undefined {
+  if (!scenes.length || !Number.isFinite(time)) return undefined
+  let low = 0, high = scenes.length - 1
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2)
+    if (scenes[middle].source.scene_start_time <= time) low = middle
+    else high = middle - 1
+  }
+  return scenes[low]
+}
+
+export function sceneName(scene: Scene) {
+  const number = scene.source.scene_id.match(/\d+$/)?.[0] || "1"
+  return `Scene ${Number(number).toString().padStart(2, "0")}`
+}
+
+export function characterIds(scene: Scene) {
+  return [...new Set([...scene.source.faces, ...(scene.analysis?.characters || [])]
+    .map(face => face.character_id).filter((id): id is string => Boolean(id)))].sort()
+}
+
+export function hasUnknown(scene: Scene) {
+  return [...scene.source.faces, ...(scene.analysis?.characters || [])].some(face => !face.character_id)
+}
+
+export function formatTime(value: number, precise = false) {
+  if (!Number.isFinite(value) || value < 0) return "00:00"
+  const rounded = Math.round(value * (precise ? 100 : 1)) / (precise ? 100 : 1)
+  return `${Math.floor(rounded / 60).toString().padStart(2, "0")}:${(rounded % 60).toFixed(precise ? 2 : 0).padStart(precise ? 5 : 2, "0")}`
+}
+
+/** Map original-frame pixel boxes into an object-fit:contain image, including its bars. */
+export function faceRectangle(bbox: Face["bbox"], imageWidth: number, imageHeight: number,
+  containerWidth: number, containerHeight: number) {
+  if (!bbox || bbox.length !== 4 || ![...bbox, imageWidth, imageHeight, containerWidth, containerHeight].every(Number.isFinite)
+    || Math.min(imageWidth, imageHeight, containerWidth, containerHeight, bbox[2], bbox[3]) <= 0) return null
+  const x = Math.max(0, bbox[0]), y = Math.max(0, bbox[1])
+  const right = Math.min(imageWidth, bbox[0] + bbox[2]), bottom = Math.min(imageHeight, bbox[1] + bbox[3])
+  if (right <= x || bottom <= y) return null
+  const scale = Math.min(containerWidth / imageWidth, containerHeight / imageHeight)
+  return { left: (containerWidth - imageWidth * scale) / 2 + x * scale,
+    top: (containerHeight - imageHeight * scale) / 2 + y * scale,
+    width: (right - x) * scale, height: (bottom - y) * scale }
+}
+
+/** Choose the visible row nearest the reading position when the scene list scrolls. */
+export function nearestVisibleScene(rows: { id: string; top: number; bottom: number }[], top: number, bottom: number) {
+  const target = top + (bottom - top) * .35
+  return rows.filter(row => row.bottom > top && row.top < bottom)
+    .sort((a, b) => Math.abs((a.top + a.bottom) / 2 - target) - Math.abs((b.top + b.bottom) / 2 - target))[0]?.id
+}
+
+export async function readJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const response = await fetch(url, { cache: "no-store", signal })
+  if (!response.ok) throw new Error(`Could not read saved data (HTTP ${response.status}).`)
+  return response.json()
+}
