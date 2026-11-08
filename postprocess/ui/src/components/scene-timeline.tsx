@@ -55,6 +55,7 @@ export function SceneTimeline({ scenes, total, query, scene, time, videoId, loop
           onDoubleClick={() => { if (!drag.current.moved && !exiting) onLoop(item) }} aria-pressed={item === scene} onClick={event => { if (!drag.current.moved || event.detail === 0) onSelect(item) }}>
           <img src={mediaUrl(videoId, item.source.frame_path)} alt="" loading="lazy" draggable={false} />
           {item.source.scene_id === loopSceneId && <span className="timeline-loop-label"><Repeat2 />Loop</span>}
+          {!match && <span className="filmstrip-number">{sceneName(item)}</span>}
           {match ? <span className="timeline-match"><span>{match.label}</span><span><Highlight text={match.text} query={query} /></span></span> : <span className="filmstrip-time">{formatTime(item.source.scene_start_time)}</span>}
           {item === scene && <span className="strip-playhead" style={{ left: `${Math.max(0, Math.min(100, (time - item.source.scene_start_time) / (item.source.scene_end_time - item.source.scene_start_time) * 100))}%` }} />}
         </Button>

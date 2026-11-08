@@ -132,6 +132,35 @@ describe("player and face inspection", () => {
     expect(node.currentTime).toBeCloseTo(30, 3)
     expect(screen.getByRole("button", { name: "Play video" })).toBeTruthy()
   })
+  it.each([
+    { label: "adjacent scenes without seeking", queue: scenes, target: null },
+    { label: "a filtered gap with one necessary seek", queue: [scenes[0], scenes[2]], target: 20 },
+  ])("crosses $label at the scheduled boundary", ({ queue, target }) => {
+    vi.useFakeTimers()
+    vi.stubGlobal("requestAnimationFrame", () => 0)
+    vi.stubGlobal("cancelAnimationFrame", () => {})
+    const view = player({ timelineScenes: queue })
+    try {
+      const node = readyVideo()
+      node.currentTime = 9.99
+      fireEvent.play(node)
+      // The native media clock can advance past the boundary before the timer runs.
+      node.currentTime = 10.004
+      const seek = vi.spyOn(node, "currentTime", "set")
+      act(() => { vi.advanceTimersByTime(20) })
+      if (target === null) {
+        expect(seek).not.toHaveBeenCalled()
+        expect(node.currentTime).toBe(10.004)
+        expect(view.onTime).toHaveBeenLastCalledWith(10.004)
+      } else {
+        expect(seek).toHaveBeenCalledExactlyOnceWith(target)
+      }
+      seek.mockRestore()
+    } finally {
+      view.unmount()
+      vi.useRealTimers()
+    }
+  })
   it("loops the pinned scene without advancing through other scenes", () => {
     player({ loopSceneId: scenes[1].source.scene_id })
     const node = readyVideo()

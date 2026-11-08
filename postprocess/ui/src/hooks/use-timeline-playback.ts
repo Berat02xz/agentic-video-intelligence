@@ -73,7 +73,12 @@ export function useTimelinePlayback({ player, scenes, loopSceneId, mode, autopla
       // Buffering can stop the media clock while real time continues.
       if (player.current.currentTime < range.end - .002) { actions.current?.schedule(); return }
       const next = ranges[ranges.indexOf(range) + 1]
-      if (next) move(next.start)
+      // Adjacent scenes already share one continuous media stream. Seeking here,
+      // even a few milliseconds backward, interrupts audio decoding unnecessarily.
+      if (next) {
+        if (Math.abs(next.start - range.end) > END_EPSILON) move(next.start)
+        else publish(player.current.currentTime)
+      }
       else if (looping) move(ranges[0].start)
       else stopAtEnd()
       actions.current?.schedule()

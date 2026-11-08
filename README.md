@@ -638,7 +638,7 @@ Frame-analysis tests use real temporary JPEG/JSON files and mocked provider resp
 
 ## Local scene workspace
 
-`postprocess/` contains a desktop React/TypeScript workspace for saved results. The video fills a rounded canvas. Navigation sits at the top-left. Separate animated scene, character, and dialogue cards sit at the top-right; hover or focus the stack to reveal additional evidence cards. The scrollable thumbnail timeline runs along the bottom of the screen, outside the rounded video frame. Browsing makes no paid API requests.
+`postprocess/` contains a desktop React/TypeScript workspace for saved results. The video fills a rounded canvas. Navigation sits at the top-left. Separate animated scene, character, and dialogue cards sit at the top-right; hover or focus the stack to reveal additional evidence cards below them, or pin details to keep them open. The scrollable thumbnail timeline runs along the bottom of the screen, outside the rounded video frame. Browsing makes no paid API requests.
 
 Build the frontend, then start the local Python server from the repository root:
 
@@ -652,7 +652,7 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Stop with `Ctrl+C`. Rebuild
 
 - **Player:** centered controls float above the timeline, over the video: play/pause, time, audio, a single saved-frame toggle, and search. Saved-frame mode pauses playback, matches the video's size and fill/fit presentation, and always shows detected face boxes. The video remains one mounted media element. Space toggles play/pause outside editable fields.
 - **Search:** type in the player or press `/`. Matching scenes filter the timeline and scene list, with animated entry/removal. Searches match saved dialogue, summaries, objects, actions, visible text, limitations, settings, and character descriptions/IDs. Matches are highlighted in text, including the top-right card and thumbnail excerpts. Clear the field or press `Escape` in it to restore scenes.
-- **Timeline:** thumbnails keep readable sizes and scroll horizontally, including for long videos. Click to seek, drag across thumbnails to scrub, or use the mouse wheel/trackpad to scroll. Playback follows only the visible timeline in order, skipping hidden source ranges and stopping after the last visible scene. The player time counter uses the combined visible duration; there is no second seek slider. Double-click a thumbnail to highlight and loop that scene; click a different scene to clear the loop and continue normal timeline playback. No-result searches pause playback. There is no separate dot/time-capsule row.
+- **Timeline:** 160x72px thumbnails show scene labels and readable timestamps and scroll horizontally, including for long videos. Click to seek, drag across thumbnails to scrub, or use the mouse wheel/trackpad to scroll. Playback follows only the visible timeline in order, skipping hidden source ranges and stopping after the last visible scene. The player time counter uses the combined visible duration; there is no second seek slider. Double-click a thumbnail to highlight and loop that scene; click a different scene to clear the loop and continue normal timeline playback. No-result searches pause playback. There is no separate dot/time-capsule row.
 - **Scenes:** the grid tool opens a compact scene list beside its button. Category and character filters apply to both this list and the timeline. Browsing or scrolling the list never changes playback until a scene is selected.
 - **Scene details:** hover or focus the top-right scene card to reveal available setting, objects, actions, visible text, limitations, people, and raw data. Empty sections are omitted. There is no duplicate evidence button or panel.
 - **Characters:** avatars use saved references, or actual frame crops for unidentified detections. Clicking a face or character filters appearances. Boxes describe saved frames, not live tracking; sampled scene evidence cannot identify a visible speaker from dialogue alone.
@@ -662,6 +662,6 @@ The project pill selects a registered local video without shifting the canvas. R
 
 Playback reads the registered source in `data/<video_id>/` with byte-range seeking. Browser codec support applies. The viewer does not modify videos, transcripts, detections, or analysis. Web uploads, chatbot retrieval, and MCP integration remain later work.
 
-See [the viewer documentation](postprocess/README.md) for source structure and validation, and [the visual review](docs/ui-review/README.md) for a current screenshot.
+See [the viewer documentation](postprocess/README.md) for source structure and validation.
 
-The viewer uses bundled Poppins fonts and shared CSS tokens for type, neutral surfaces, spacing, icons, and rounding. See the [design guidelines](docs/DESIGN_GUIDELINES.md) for the rules used across the UI.
+The viewer uses bundled Poppins fonts and shared CSS tokens for type, neutral surfaces, spacing, icons, and rounding.

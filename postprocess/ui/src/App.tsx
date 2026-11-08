@@ -15,13 +15,13 @@ import { characterIds, hasUnknown, mediaUrl, prepareScenes, readJson, sceneAtTim
   type Face, type Registry, type Scene, type Snapshot, type Video } from "@/lib/video"
 
 const AnalysisOverview = lazy(() => import("@/components/analysis-overview"))
-type Preferences = { fit: boolean; theme: string; autoplay: boolean }
+type Preferences = { theme: string; autoplay: boolean }
 function initialPreferences(): Preferences {
-  const result = { fit: false, theme: "dark", autoplay: false }
+  const result = { theme: "dark", autoplay: false }
   try {
     const saved = JSON.parse(localStorage.getItem("video-context-studio") || "{}")
     if (saved.theme === "light" || saved.theme === "dark") result.theme = saved.theme
-    for (const key of ["fit", "autoplay"] as const) if (typeof saved[key] === "boolean") result[key] = saved[key]
+    if (typeof saved.autoplay === "boolean") result.autoplay = saved.autoplay
   } catch { /* Keep defaults when storage is unavailable. */ }
   if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) result.autoplay = false
   return result
@@ -146,7 +146,7 @@ export default function App() {
   return <TooltipProvider><div className="video-studio">
     <main className="canvas-frame" aria-label="Video analysis canvas">
       {loading ? <Skeleton className="canvas-loading" /> : video && scene ? <VideoPlayer key={videoId} video={video} scenes={scenes} timelineScenes={filtered} loopSceneId={loopSceneId} scene={scene}
-        mode={view === "explorer" ? mode : "inactive"} autoplay={preferences.autoplay} fit={preferences.fit}
+        mode={view === "explorer" ? mode : "inactive"} autoplay={preferences.autoplay} fit={false}
         seekRequest={seekRequest} onMode={setMode} onTime={updateTime} onFace={faceSelected}
         query={query} onQuery={setQuery} searchRef={search} resultCount={filtered.length} totalCount={scenes.length} filtered={hasFilters} onReset={resetFilters} />
         : <Empty className="canvas-empty"><EmptyHeader><EmptyMedia variant="icon"><Film /></EmptyMedia><EmptyTitle>No scenes to display</EmptyTitle><EmptyDescription>Choose a saved video from the library.</EmptyDescription></EmptyHeader></Empty>}

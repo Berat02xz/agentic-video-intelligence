@@ -5,7 +5,6 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
-import { ScrollArea } from "@/components/ui/scroll-area"
 import { Progress } from "@/components/ui/progress"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { characterIds, formatTime, hasUnknown, mediaUrl, type Scene } from "@/lib/video"
@@ -25,7 +24,7 @@ export function DataTable({ scenes, videoId, references, onCharacter }: {
   }, [scenes, sortByCount])
   return <Card className="analytics-characters">
     <CardHeader><CardTitle>Character coverage</CardTitle></CardHeader>
-    <CardContent><ScrollArea className="character-coverage-scroll" viewportProps={{ tabIndex: 0, "aria-label": "Character coverage rows" }}>
+    <CardContent><div className="character-coverage-scroll" role="region" tabIndex={0} aria-label="Character coverage rows">
       <Table><TableHeader><TableRow>
         <TableHead>Character</TableHead><TableHead><Button variant="ghost" size="sm" className="-ml-3" onClick={() => setSortByCount(!sortByCount)} aria-label="Sort character coverage">Scenes<ArrowUpDown /></Button></TableHead>
         <TableHead className="hidden sm:table-cell">Coverage</TableHead><TableHead className="hidden md:table-cell">First seen</TableHead><TableHead className="w-20"><span className="sr-only">Actions</span></TableHead>
@@ -40,7 +39,7 @@ export function DataTable({ scenes, videoId, references, onCharacter }: {
         </TableRow>)}
         {!rows.length && <TableRow><TableCell colSpan={5} className="h-24 text-center text-muted-foreground">No character detections in this snapshot.</TableCell></TableRow>}
       </TableBody></Table>
-    </ScrollArea></CardContent>
+    </div></CardContent>
   </Card>
 }
 
