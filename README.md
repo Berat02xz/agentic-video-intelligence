@@ -6,7 +6,35 @@ This research project is being developed as a diploma thesis. Users will be able
 
 ## Project status
 
-The local preprocessing pipeline and structured frame analysis are implemented. Preprocessing registers videos, detects cuts, extracts frames/audio, matches anonymous characters locally, and transcribes speech. The `process/` stage analyzes labeled, optimized frames with GPT-6 Luna through immediate requests or the Batch API. Character descriptions include appearance, visible actions, expressions, and cautious emotion interpretations. The frontend, database, embeddings, retrieval, and MCP integration below remain planned.
+The local preprocessing pipeline, structured frame analysis, and React dashboard are implemented. Preprocessing registers videos, detects cuts, extracts frames/audio, matches anonymous characters locally, and transcribes speech. The `process/` stage analyzes labeled, optimized frames with GPT-6 Luna through immediate requests or the Batch API. Character descriptions include appearance, visible actions, expressions, and cautious emotion interpretations. The `postprocess/` dashboard browses saved videos, scenes, transcripts, character evidence, and analysis statistics. Web uploads, database storage, embeddings, retrieval, and MCP integration remain planned; the architecture and roadmap below describe that broader target.
+
+## Quick start: open the website
+
+Run these commands in PowerShell from the repository root. You need Python 3.11 or 3.12 and Node.js 22.12+ or 24 LTS for the frontend build.
+
+```powershell
+# First-time setup: skip this if .venv already exists.
+python -m venv .venv
+
+# Install frontend dependencies and build the website.
+npm --prefix postprocess/ui ci
+npm --prefix postprocess/ui run build
+
+# Start the local server and leave this terminal running.
+.\.venv\Scripts\python.exe -m postprocess.serve
+```
+
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Stop the server with `Ctrl+C`. On later runs, only the last command is needed unless you changed the frontend; rebuild it after changes. If port 8000 is occupied, add `--port 8001` and open port 8001 instead.
+
+The viewer uses Python's standard library, so it does not require the processing dependencies, an API key, or a database. It reads existing results from `data/`; with no saved videos, the dashboard shows an empty library. To create results, follow [preprocessing setup](#preprocessing-setup) below. To inspect another output folder, start the server with `--data-dir "D:\path\to\data"`.
+
+For live frontend development, keep the Python server on port 8000 and run this in a second terminal:
+
+```powershell
+npm --prefix postprocess/ui run dev
+```
+
+Open the local URL printed by Vite. It reloads frontend changes and proxies video and API requests to the Python server. See [postprocess/README.md](postprocess/README.md) for the dashboard views, structure, and checks.
 
 ## GitHub repository description
 
@@ -610,59 +638,30 @@ Frame-analysis tests use real temporary JPEG/JSON files and mocked provider resp
 
 ## Local scene workspace
 
-`postprocess/` contains a React/TypeScript viewer built with official shadcn/ui components and Tailwind. It reads existing local results; opening the viewer makes no paid API requests.
+`postprocess/` contains a desktop React/TypeScript workspace for saved results. The video fills a rounded canvas. Navigation sits at the top-left. Separate animated scene, character, and dialogue cards sit at the top-right; hover or focus the stack to reveal additional evidence cards. The scrollable thumbnail timeline runs along the bottom of the screen, outside the rounded video frame. Browsing makes no paid API requests.
 
-Build the frontend once (Node.js 22.12+ or 24 LTS), then start the Python server from the repository root:
+Build the frontend, then start the local Python server from the repository root:
 
 ```powershell
-cd postprocess/ui
-npm ci
-npm run build
-cd ../..
+npm --prefix postprocess/ui ci
+npm --prefix postprocess/ui run build
 .\.venv\Scripts\python.exe -m postprocess.serve
 ```
 
-Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Keep the terminal running; stop with `Ctrl+C`. Rebuild after changing frontend code. Node is only required to build or develop the frontend; the Python server serves the compiled files. Use `--port 8001` if needed, or `--data-dir data/comparison` to inspect another output root. A missing frontend build produces a helpful build instruction instead of a blank page.
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Stop with `Ctrl+C`. Rebuild and refresh after frontend changes. Python code changes require a server restart. For live development, run `npm --prefix postprocess/ui run dev` in a second terminal while Python stays on port 8000.
 
-The workspace keeps a single video player visible beside a scrollable scene list. Clicking a scene or using Previous/Next seeks the actual source video. The timeline seeks continuously while dragging, and ordinary playback updates the selected scene and its evidence. **Preview on scroll** seeks to the visible scene near the list's reading position; turn it off to browse without changing playback. **Show current scene** brings the playing scene back into the list, clearing filters if necessary. Thumbnails are still images, so browsing 98 scenes does not create 98 video players.
+- **Player:** centered controls float above the timeline, over the video: play/pause, time, audio, a single saved-frame toggle, and search. Saved-frame mode pauses playback, matches the video's size and fill/fit presentation, and always shows detected face boxes. The video remains one mounted media element. Space toggles play/pause outside editable fields.
+- **Search:** type in the player or press `/`. Matching scenes filter the timeline and scene list, with animated entry/removal. Searches match saved dialogue, summaries, objects, actions, visible text, limitations, settings, and character descriptions/IDs. Matches are highlighted in text, including the top-right card and thumbnail excerpts. Clear the field or press `Escape` in it to restore scenes.
+- **Timeline:** thumbnails keep readable sizes and scroll horizontally, including for long videos. Click to seek, drag across thumbnails to scrub, or use the mouse wheel/trackpad to scroll. Playback follows only the visible timeline in order, skipping hidden source ranges and stopping after the last visible scene. The player time counter uses the combined visible duration; there is no second seek slider. Double-click a thumbnail to highlight and loop that scene; click a different scene to clear the loop and continue normal timeline playback. No-result searches pause playback. There is no separate dot/time-capsule row.
+- **Scenes:** the grid tool opens a compact scene list beside its button. Category and character filters apply to both this list and the timeline. Browsing or scrolling the list never changes playback until a scene is selected.
+- **Scene details:** hover or focus the top-right scene card to reveal available setting, objects, actions, visible text, limitations, people, and raw data. Empty sections are omitted. There is no duplicate evidence button or panel.
+- **Characters:** avatars use saved references, or actual frame crops for unidentified detections. Clicking a face or character filters appearances. Boxes describe saved frames, not live tracking; sampled scene evidence cannot identify a visible speaker from dialogue alone.
+- **Analytics:** compact snapshot statistics and character coverage sit beside processing diagnostics: saved per-stage durations, input/output tokens, recorded attempts, estimated API cost, and the span between first and last API result records. The face chart has been removed. Missing measurements display as unrecorded. The recording span is not per-request latency or queue wait; these were not saved.
 
-Switch **Video / Frame** to inspect the original representative image with face rectangles. Green boxes indicate assigned character IDs; amber boxes indicate unidentified detections. Coordinates come from the original image and account for resizing and letterboxing. Click a labeled box to filter scenes for that character (or unidentified people). Face boxes appear on saved frames, where the detections are valid; they are not live face tracking on the moving video. Frame mode pauses the video and its audio.
+The project pill selects a registered local video without shifting the canvas. Refresh the page to load updated analysis. Theme tokens, radii, layout, highlights, and animations live in `postprocess/ui/src/index.css`. Desktop browser checks cover 1280x720, 1440x900, and 1920x1080, plus a 700-scene search/scrolling scenario.
 
-The sidebar discovers videos and character references automatically. Search descriptions, dialogue, scene IDs, and character IDs, or filter to dialogue, people, or unidentified people. Category counts respect the other active filters. Settings include analysis status, compact scene rows, face boxes, autoplay, and scrolling previews. Theme and display preferences persist locally. Press `/` to search; standard shadcn keyboard navigation works for tabs, menus, and the timeline.
+Playback reads the registered source in `data/<video_id>/` with byte-range seeking. Browser codec support applies. The viewer does not modify videos, transcripts, detections, or analysis. Web uploads, chatbot retrieval, and MCP integration remain later work.
 
-Scene evidence includes visual descriptions, assigned timestamped dialogue, character appearance/expression/emotion/actions, objects, visible text, local face-match scores, and raw scene JSON. On narrower screens, scene details open in a sheet and the character sidebar collapses. Dialogue can cross a scene boundary and does not identify a visible speaker. The single player includes play/pause, audio, speed, previous/next scene, scene looping, and fullscreen. Autoplay starts muted to meet browser policies; enable audio in the player. Reduced-motion preferences disable autoplay initially.
+See [the viewer documentation](postprocess/README.md) for source structure and validation, and [the visual review](docs/ui-review/README.md) for a current screenshot.
 
-Playback uses the registered source inside `data/<video_id>/` and byte-range seeking. Missing sources still allow frame and evidence inspection. Browser codec support applies; H.264/AAC MP4 is a practical input. The viewer does not generate clips or modify saved videos, detections, transcripts, or analysis.
-
-```text
-postprocess/
-    __init__.py
-    serve.py                 # Local HTTP server, discovery, assets, video seeking
-    test_postprocess.py      # All Python viewer tests
-    ui/
-        package.json         # Build, dev, and test commands
-        components.json      # shadcn configuration
-        src/
-            App.tsx          # Workspace, sidebar, filters, scroll navigation
-            index.css        # Theme and responsive composition
-            main.tsx         # React entry point
-            lib/             # Saved data types, timing, face geometry
-            components/      # Player, face frame, scene evidence
-                ui/          # Official shadcn components
-            hooks/           # shadcn responsive sidebar hook
-            viewer.test.tsx  # All frontend interaction tests
-        dist/                # Generated by npm run build; ignored by Git
-```
-
-Run the server and frontend checks:
-
-```powershell
-.\.venv\Scripts\python.exe -m unittest postprocess.test_postprocess -v
-cd postprocess/ui
-npm test
-npm run build
-```
-
-The Python tests cover media byte ranges, source discovery, asset serving, missing builds, and restricted file access. Frontend tests cover real element seeking, scroll previews and their switch, playback selection, looping, frame mode, face geometry, filtering, and error handling. These DOM tests do not decode media or replace a visual browser review.
-
-For UI development, run `npm run dev` inside `postprocess/ui` while the Python server is running on port 8000. Vite serves the frontend with live reload and proxies `/api` and `/data` locally. The normal viewer only needs the Python server after a build. The server binds to localhost and exposes compiled UI assets, analysis snapshots, character metadata, JPEGs, and registered source videos. It does not expose frontend source files, the repository root, or `.env`. Chatbot retrieval and MCP integration remain later work.
+The viewer uses bundled Poppins fonts and shared CSS tokens for type, neutral surfaces, spacing, icons, and rounding. See the [design guidelines](docs/DESIGN_GUIDELINES.md) for the rules used across the UI.

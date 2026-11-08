@@ -17,6 +17,29 @@ export interface Person {
   actions: string[]
 }
 
+export interface ScenePerson {
+  key: string
+  characterId: string | null
+  face?: Face
+  observation?: Person
+}
+
+/** Merge detections and descriptions without showing one identity twice. */
+export function scenePeople(scene: Scene): ScenePerson[] {
+  const people: ScenePerson[] = []
+  for (const face of scene.source.faces) {
+    const key = face.character_id || face.face_id
+    if (!people.some(person => person.key === key)) people.push({ key, characterId: face.character_id, face })
+  }
+  for (const [index, observation] of (scene.analysis?.characters || []).entries()) {
+    const existing = people.find(person => (observation.character_id && person.characterId === observation.character_id)
+      || (observation.face_id && person.face?.face_id === observation.face_id))
+    if (existing) existing.observation = observation
+    else people.push({ key: observation.character_id || observation.face_id || `person_${index}`, characterId: observation.character_id, observation })
+  }
+  return people
+}
+
 export interface Dialogue {
   segment_id: string
   start_time: number
@@ -124,16 +147,18 @@ export function formatTime(value: number, precise = false) {
 
 /** Map original-frame pixel boxes into an object-fit:contain image, including its bars. */
 export function faceRectangle(bbox: Face["bbox"], imageWidth: number, imageHeight: number,
-  containerWidth: number, containerHeight: number) {
-  if (!bbox || bbox.length !== 4 || ![...bbox, imageWidth, imageHeight, containerWidth, containerHeight].every(Number.isFinite)
-    || Math.min(imageWidth, imageHeight, containerWidth, containerHeight, bbox[2], bbox[3]) <= 0) return null
+  containerWidth: number, containerHeight: number, fit: "contain" | "cover" = "contain", zoom = 1) {
+  if (!bbox || bbox.length !== 4 || ![...bbox, imageWidth, imageHeight, containerWidth, containerHeight, zoom].every(Number.isFinite)
+    || Math.min(imageWidth, imageHeight, containerWidth, containerHeight, bbox[2], bbox[3], zoom) <= 0) return null
   const x = Math.max(0, bbox[0]), y = Math.max(0, bbox[1])
   const right = Math.min(imageWidth, bbox[0] + bbox[2]), bottom = Math.min(imageHeight, bbox[1] + bbox[3])
   if (right <= x || bottom <= y) return null
-  const scale = Math.min(containerWidth / imageWidth, containerHeight / imageHeight)
-  return { left: (containerWidth - imageWidth * scale) / 2 + x * scale,
+  const scale = (fit === "cover" ? Math.max : Math.min)(containerWidth / imageWidth, containerHeight / imageHeight) * zoom
+  const rect = { left: (containerWidth - imageWidth * scale) / 2 + x * scale,
     top: (containerHeight - imageHeight * scale) / 2 + y * scale,
     width: (right - x) * scale, height: (bottom - y) * scale }
+  if (rect.left + rect.width <= 0 || rect.top + rect.height <= 0 || rect.left >= containerWidth || rect.top >= containerHeight) return null
+  return rect
 }
 
 /** Choose the visible row nearest the reading position when the scene list scrolls. */
@@ -147,4 +172,29 @@ export async function readJson<T>(url: string, signal?: AbortSignal): Promise<T>
   const response = await fetch(url, { cache: "no-store", signal })
   if (!response.ok) throw new Error(`Could not read saved data (HTTP ${response.status}).`)
   return response.json()
+}
+
+export function sceneFields(scene: Scene): { label: string; text: string }[] {
+  const a = scene.analysis
+  return [
+    ...scene.source.dialogue_context.map(item => ({ label: "Dialogue", text: item.text })),
+    { label: "Scene", text: scene.source.scene_id },
+    { label: "Summary", text: a?.visual_summary || "" },
+    { label: "Setting", text: a?.setting || "" },
+    ...characterIds(scene).map(text => ({ label: "Character", text })),
+    ...([['Objects', a?.objects], ['Actions', a?.visible_actions], ['Visible text', a?.visible_text], ['Limitations', a?.limitations], ['Subjects', a?.subjects]] as const)
+      .flatMap(([label, values]) => (values || []).map(text => ({ label, text }))),
+    ...(a?.characters || []).flatMap(person => [person.appearance, person.facial_expression, person.apparent_emotion, ...(person.actions || [])]
+      .filter((value): value is string => Boolean(value)).map(text => ({ label: "People", text }))),
+  ]
+}
+
+export function sceneMatch(scene: Scene, query: string) {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return null
+  const field = sceneFields(scene).find(item => item.text.toLowerCase().includes(needle))
+  if (!field) return null
+  const index = field.text.toLowerCase().indexOf(needle)
+  const start = Math.max(0, index - 10), end = Math.min(field.text.length, index + needle.length + 55)
+  return { label: field.label, text: `${start ? "..." : ""}${field.text.slice(start, end)}${end < field.text.length ? "..." : ""}` }
 }

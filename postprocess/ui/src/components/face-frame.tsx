@@ -11,14 +11,16 @@ interface Props {
   labels?: boolean
   onFace?: (face: Face) => void
   className?: string
+  presentation?: "fit" | "fill"
 }
 
-export function FaceFrame({ videoId, scene, boxes, labels = true, onFace, className }: Props) {
+export function FaceFrame({ videoId, scene, boxes, labels = true, onFace, className, presentation = "fit" }: Props) {
   const container = useRef<HTMLDivElement>(null)
   const imageRef = useRef<HTMLImageElement>(null)
   const [image, setImage] = useState({ width: 0, height: 0 })
   const [size, setSize] = useState({ width: 0, height: 0 })
   const [failed, setFailed] = useState(false)
+  const [zoom, setZoom] = useState(1)
   const src = mediaUrl(videoId, scene.source.frame_path)
 
   useEffect(() => {
@@ -31,20 +33,23 @@ export function FaceFrame({ videoId, scene, boxes, labels = true, onFace, classN
   useEffect(() => {
     const node = container.current
     if (!node) return
-    const measure = () => setSize({ width: node.clientWidth, height: node.clientHeight })
+    const measure = () => {
+      setSize({ width: node.clientWidth, height: node.clientHeight })
+      setZoom(presentation === "fill" ? Number.parseFloat(getComputedStyle(node).getPropertyValue("--media-fill-zoom")) || 1 : 1)
+    }
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(node)
     return () => observer.disconnect()
-  }, [])
+  }, [presentation])
 
-  return <div ref={container} className={cn("face-frame relative size-full overflow-hidden bg-black", className)}>
+  return <div ref={container} data-presentation={presentation} className={cn("face-frame relative size-full overflow-hidden bg-black", className)}>
     {!failed && src ? <img ref={imageRef} src={src} alt={`Representative frame for ${scene.source.scene_id}`}
-      className="absolute inset-0 size-full object-contain" loading={labels ? "eager" : "lazy"} onError={() => setFailed(true)}
+      className="face-frame-image" loading={labels ? "eager" : "lazy"} onError={() => setFailed(true)}
       onLoad={event => setImage({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} />
       : <span className="absolute inset-0 grid place-items-center text-xs text-neutral-400">Frame unavailable</span>}
     {boxes && !failed && scene.source.faces.map(face => {
-      const rect = faceRectangle(face.bbox, image.width, image.height, size.width, size.height)
+      const rect = faceRectangle(face.bbox, image.width, image.height, size.width, size.height, presentation === "fill" ? "cover" : "contain", zoom)
       if (!rect) return null
       const label = face.character_id || `Unidentified · ${face.face_id}`
       const content = labels && <Badge className={cn("pointer-events-none absolute -left-px rounded-sm px-1 py-0.5 font-mono text-[9px]",

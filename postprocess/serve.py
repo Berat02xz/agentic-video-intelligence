@@ -10,6 +10,7 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+from .diagnostics import project_diagnostics
 
 LOGGER = logging.getLogger(__name__)
 VIEWER_DIR = Path(__file__).resolve().parent
@@ -68,6 +69,12 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 self.send_ui_file(path)
             elif path == "/api/videos":
                 self.send_json({"videos": self.list_videos()})
+            elif match := re.fullmatch(r"/api/videos/([A-Za-z0-9_-]{1,128})/diagnostics", path):
+                folder = (self.data_dir / match[1]).resolve()
+                if not folder.is_relative_to(self.data_dir) or not folder.is_dir():
+                    self.send_error(404)
+                    return
+                self.send_json(project_diagnostics(folder))
             elif path.startswith("/data/"):
                 self.send_video_file(path)
             else:

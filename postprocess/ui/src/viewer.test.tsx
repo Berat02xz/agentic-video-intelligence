@@ -5,7 +5,9 @@ import userEvent from "@testing-library/user-event"
 import App from "./App"
 import { FaceFrame } from "./components/face-frame"
 import { VideoPlayer } from "./components/video-player"
+import { Highlight } from "./components/highlight"
 import { SectionCards } from "./components/section-cards"
+import { playbackDuration, playbackRanges, positionAtSource, sourceAtPosition } from "./lib/playback"
 import { faceRectangle, mediaUrl, nearestVisibleScene, prepareScenes, sceneAtTime, type Scene } from "./lib/video"
 
 const scenes: Scene[] = [0, 1, 2].map(index => ({
@@ -15,7 +17,7 @@ const scenes: Scene[] = [0, 1, 2].map(index => ({
     faces: index < 2 ? [{ face_id: "face_01", character_id: index === 0 ? "character_001" : null, bbox: [100, 80, 200, 300] }] : [],
     dialogue_context: index === 0 ? [{ segment_id: "segment_1", start_time: 1, end_time: 3, text: "Hello from the desert." }] : [] },
   analysis: { visual_summary: ["A person in the desert.", "A distant person.", "An empty desert."][index],
-    setting: "Desert", characters: [], subjects: [], objects: [], visible_actions: [], visible_text: [], dialogue_summary: null, limitations: [] },
+    setting: "Desert", characters: [], subjects: [], objects: index === 1 ? ["Copper bowl"] : [], visible_actions: [], visible_text: [], dialogue_summary: null, limitations: [] },
 }))
 const video = { video_id: "test", title: "Trailer.mp4", source_path: "source.mp4", has_characters: true }
 
@@ -36,7 +38,7 @@ beforeEach(() => {
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {})
   vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {})
   vi.stubGlobal("fetch", vi.fn(async (url: string) => ({ ok: true, json: async () => url === "/api/videos"
-    ? { videos: [video] } : url.endsWith("characters.json")
+    ? { videos: [video] } : url.endsWith("diagnostics") ? { stages: [{ id: "faces", label: "Face matching", duration_seconds: 3, status: "completed" }], local_processing_seconds: 3, analysis_recording_span_seconds: 10, estimated_cost_usd: .0123, unpriced_attempts: 0, input_tokens: 100, output_tokens: 20, attempts: 3, modes: ["immediate"], model: "fixture-model" } : url.endsWith("characters.json")
       ? { characters: [{ character_id: "character_001", reference_path: "faces/character_001.jpg" }] }
       : { frames: structuredClone(scenes), summary: { completed: 3 } } })))
 })
@@ -51,13 +53,15 @@ function readyVideo() {
 }
 async function openWorkspace() {
   render(<App />)
+  await screen.findByRole("button", { name: "Jump to Scene 03" })
+  fireEvent.click(screen.getByRole("button", { name: "Browse scenes" }))
   await screen.findByRole("button", { name: "Select Scene 03 at 00:20" })
   return readyVideo()
 }
 function player(overrides = {}) {
   const onTime = vi.fn(), onMode = vi.fn(), onSelect = vi.fn()
-  const props = { video, scenes, scene: scenes[0], mode: "video", boxes: true, autoplay: false, seekRequest: null,
-    onMode, onTime, onSelect, onBoxes: vi.fn(), onFace: vi.fn(), ...overrides }
+  const props = { video, scenes, scene: scenes[0], mode: "video", autoplay: false, seekRequest: null,
+    onMode, onTime, onSelect, onFace: vi.fn(), ...overrides }
   return { ...render(<VideoPlayer {...props} />), props, onTime, onMode, onSelect }
 }
 
@@ -68,6 +72,13 @@ describe("saved media and geometry", () => {
     expect(faceRectangle([-20, 80, 120, 300], 1280, 720, 640, 360)?.width).toBe(50)
     expect(faceRectangle([2000, 80, 200, 300], 1280, 720, 640, 360)).toBeNull()
     expect(faceRectangle([100, 80, 200, 300], 0, 0, 640, 360)).toBeNull()
+  })
+  it("maps face boxes through the same fill and zoom as the video", () => {
+    const rect = faceRectangle([500, 200, 200, 300], 1280, 720, 640, 480, "cover", 1.18)!
+    expect(rect.left).toBeCloseTo(209.8667)
+    expect(rect.top).toBeCloseTo(114.1333)
+    expect(rect.width).toBeCloseTo(157.3333)
+    expect(rect.height).toBeCloseTo(236)
   })
   it("keeps URLs local and rejects traversal and remote references", () => {
     expect(mediaUrl("id", "frames/a b.jpg")).toBe("/data/id/frames/a%20b.jpg")
@@ -89,27 +100,60 @@ describe("saved media and geometry", () => {
 })
 
 describe("player and face inspection", () => {
-  it("seeks the real media element as the accessible timeline changes", () => {
-    const { onTime, onMode } = player()
-    const node = readyVideo()
-    fireEvent.keyDown(screen.getByRole("slider", { name: "Video timeline" }), { key: "End" })
-    expect(node.currentTime).toBe(30)
-    expect(onTime).toHaveBeenCalledWith(30)
-    expect(onMode).toHaveBeenCalledWith("video")
+  it("uses the thumbnail timeline without a duplicate seek control", () => {
+    player()
+    readyVideo()
+    expect(screen.queryByRole("slider", { name: "Video timeline" })).toBeNull()
   })
   it("applies a scene selection even when metadata arrives after the request", () => {
     player({ scene: scenes[1], seekRequest: { time: 10, serial: 1, play: false } })
     expect(readyVideo().currentTime).toBe(10)
   })
-  it("loops the selected scene and lets timeline seeking move the loop to another scene", () => {
+  it("keeps playback controls minimal and stops at the end", () => {
     player()
     const node = readyVideo()
-    fireEvent.click(screen.getByRole("button", { name: "Loop selected scene" }))
-    node.currentTime = 10.2; fireEvent.timeUpdate(node)
-    expect(node.currentTime).toBe(0)
-    fireEvent.keyDown(screen.getByRole("slider", { name: "Video timeline" }), { key: "End" })
-    node.currentTime = 30; fireEvent.timeUpdate(node)
+    for (const name of ["Loop selected scene", "Fullscreen media", "Previous scene", "Next scene"]) {
+      expect(screen.queryByRole("button", { name })).toBeNull()
+    }
+    expect(screen.queryByRole("combobox", { name: "Playback speed" })).toBeNull()
+    fireEvent.play(node)
+    expect(screen.getByRole("button", { name: "Pause video" })).toBeTruthy()
+    fireEvent.ended(node)
+    expect(screen.getByRole("button", { name: "Play video" })).toBeTruthy()
+  })
+  it("plays only the visible queue, skips gaps, and stops after its last scene", () => {
+    player({ timelineScenes: [scenes[0], scenes[2]] })
+    const node = readyVideo()
+    expect(document.querySelector(".transport-row > span")?.textContent).toContain("00:20")
+    fireEvent.click(screen.getByRole("button", { name: "Play video" }))
+    node.currentTime = 10; fireEvent.timeUpdate(node)
     expect(node.currentTime).toBe(20)
+    node.currentTime = 30; fireEvent.timeUpdate(node)
+    expect(node.currentTime).toBeCloseTo(30, 3)
+    expect(screen.getByRole("button", { name: "Play video" })).toBeTruthy()
+  })
+  it("loops the pinned scene without advancing through other scenes", () => {
+    player({ loopSceneId: scenes[1].source.scene_id })
+    const node = readyVideo()
+    expect(node.currentTime).toBe(10)
+    fireEvent.click(screen.getByRole("button", { name: "Play video" }))
+    node.currentTime = 20; fireEvent.timeUpdate(node)
+    expect(node.currentTime).toBe(10)
+    expect(screen.getByRole("button", { name: "Pause video" })).toBeTruthy()
+  })
+  it("toggles playback with Space without intercepting spaces typed in search", () => {
+    player()
+    readyVideo()
+    const play = vi.mocked(HTMLMediaElement.prototype.play)
+    fireEvent.keyDown(document, { key: " ", code: "Space" })
+    expect(screen.getByRole("button", { name: "Pause video" })).toBeTruthy()
+    expect(play).toHaveBeenCalledTimes(1)
+    fireEvent.keyDown(document, { key: " ", code: "Space", repeat: true })
+    expect(play).toHaveBeenCalledTimes(1)
+    fireEvent.keyDown(document, { key: " ", code: "Space" })
+    expect(screen.getByRole("button", { name: "Play video" })).toBeTruthy()
+    fireEvent.keyDown(screen.getByRole("searchbox"), { key: " ", code: "Space" })
+    expect(play).toHaveBeenCalledTimes(1)
   })
   it("draws a labeled clickable face box after the original image loads", () => {
     const onFace = vi.fn()
@@ -140,7 +184,7 @@ describe("player and face inspection", () => {
 })
 
 describe("workspace interactions", () => {
-  it("shows live dashboard statistics and deduplicates dialogue shared across scenes", () => {
+  it("shows snapshot statistics and deduplicates shared dialogue", () => {
     const repeated = structuredClone(scenes[1])
     repeated.source.dialogue_context = scenes[0].source.dialogue_context
     render(<SectionCards scenes={[scenes[0], repeated, scenes[2]]} />)
@@ -148,68 +192,156 @@ describe("workspace interactions", () => {
     expect(card.querySelector('[data-slot="card-title"]')?.textContent).toBe("1")
     const matched = screen.getByText("Matched faces").closest('[data-slot="card"]')!
     expect(matched.querySelector('[data-slot="card-title"]')?.textContent).toBe("50%")
-    expect(screen.queryByText("Total Revenue")).toBeNull()
   })
-  it("pauses playback for the dashboard overview and drills into real character scenes", async () => {
+  it("filters the timeline from player search, seeks a match, and restores scenes when cleared", async () => {
     const node = await openWorkspace()
-    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "Hello" } })
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ width: 640, height: 360, top: 0, left: 0, right: 640, bottom: 360 } as DOMRect)
-    await userEvent.click(screen.getByRole("button", { name: "Analysis overview" }))
-    await screen.findByRole("button", { name: "Explore unknown" })
-    expect(screen.getByText("Faces across the video")).toBeTruthy()
-    expect(node.hidden).toBe(true)
-    expect(HTMLMediaElement.prototype.pause).toHaveBeenCalled()
-    expect(document.querySelectorAll("video")).toHaveLength(1)
-    await userEvent.click(screen.getByRole("button", { name: "Explore unknown" }))
-    await waitFor(() => expect(node.currentTime).toBe(10))
-    expect(node.hidden).toBe(false)
-    const list = screen.getByLabelText("Scrollable scenes")
-    expect(within(list).getAllByRole("button")).toHaveLength(1)
-    expect(within(list).getByRole("button", { name: "Select Scene 02 at 00:10" })).toBeTruthy()
-  })
-  it("uses one persistent player, seeks scene clicks, and follows actual playback", async () => {
-    const node = await openWorkspace()
-    expect(document.querySelectorAll("video")).toHaveLength(1)
-    fireEvent.click(screen.getByRole("button", { name: "Select Scene 02 at 00:10" }))
+    const timeline = screen.getByLabelText("Scene thumbnails")
+    const search = screen.getByRole("searchbox", { name: "Search video" })
+    expect(search.closest(".transport-row")).toBeTruthy()
+    fireEvent.change(search, { target: { value: "bowl" } })
+    await waitFor(() => expect(within(timeline).getAllByRole("button")).toHaveLength(1))
+    expect(within(timeline).getByRole("button", { name: "Jump to Scene 02" })).toBeTruthy()
     expect(node.currentTime).toBe(10)
-    expect(screen.getByText("A distant person.", { selector: ".visual-summary" })).toBeTruthy()
-    node.currentTime = 21; fireEvent.timeUpdate(node)
-    expect(screen.getByRole("button", { name: "Select Scene 03 at 00:20" }).getAttribute("aria-pressed")).toBe("true")
+    await waitFor(() => expect(screen.getByLabelText("Objects").querySelector("mark")?.textContent).toBe("bowl"))
+    fireEvent.click(screen.getByRole("button", { name: "Clear search and filters" }))
+    await waitFor(() => expect(within(timeline).getAllByRole("button")).toHaveLength(3))
     expect(document.querySelectorAll("video")).toHaveLength(1)
   })
-  it("seeks the visible scene on scroll and respects the scroll-preview switch", async () => {
+  it("highlights dialogue case-insensitively and treats search as literal text", async () => {
+    await openWorkspace()
+    const search = screen.getByRole("searchbox")
+    fireEvent.change(search, { target: { value: "HELLO" } })
+    expect(screen.getByLabelText("Scene dialogue").querySelector("mark")?.textContent).toBe("Hello")
+    fireEvent.change(search, { target: { value: "objects" } })
+    await waitFor(() => expect(within(screen.getByLabelText("Scene thumbnails")).queryAllByRole("button", { name: /^Jump to/ })).toHaveLength(0))
+    expect(screen.getAllByText("No matching scenes").length).toBeGreaterThan(0)
+    fireEvent.change(search, { target: { value: "[" } })
+    expect(screen.getByRole("searchbox").getAttribute("value")).toBe("[")
+  })
+  it("pins a double-clicked thumbnail and clears its loop on another scene click", async () => {
     const node = await openWorkspace()
-    const list = screen.getByLabelText("Scrollable scenes")
-    vi.spyOn(list, "getBoundingClientRect").mockReturnValue({ top: 0, bottom: 600 } as DOMRect)
-    const rows = within(list).getAllByRole("button")
-    rows.forEach((row, i) => vi.spyOn(row, "getBoundingClientRect").mockReturnValue({ top: i * 300, bottom: i * 300 + 100 } as DOMRect))
-    fireEvent.wheel(list); fireEvent.scroll(list)
-    await waitFor(() => expect(node.currentTime).toBe(10))
-    fireEvent.click(screen.getByRole("switch", { name: "Preview scenes while scrolling" }))
-    fireEvent.click(screen.getByRole("button", { name: "Select Scene 01 at 00:00" }))
-    fireEvent.wheel(list); fireEvent.scroll(list)
+    const second = screen.getByRole("button", { name: "Jump to Scene 02" })
+    fireEvent.doubleClick(second)
+    expect(second.getAttribute("data-looped")).toBe("true")
+    expect(node.currentTime).toBe(10)
+    fireEvent.click(screen.getByRole("button", { name: "Play video" }))
+    node.currentTime = 20; fireEvent.timeUpdate(node)
+    expect(node.currentTime).toBe(10)
+    fireEvent.click(screen.getByRole("button", { name: "Jump to Scene 03" }))
+    expect(second.getAttribute("data-looped")).toBe("false")
+    expect(node.currentTime).toBe(20)
+    node.currentTime = 30; fireEvent.timeUpdate(node)
+    expect(screen.getByRole("button", { name: "Play video" })).toBeTruthy()
+  })
+  it("pauses an empty timeline and clears a loop removed by search", async () => {
+    await openWorkspace()
+    fireEvent.doubleClick(screen.getByRole("button", { name: "Jump to Scene 02" }))
+    fireEvent.click(screen.getByRole("button", { name: "Play video" }))
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "no_matching_moment" } })
+    await waitFor(() => expect(screen.getByRole<HTMLButtonElement>("button", { name: "Play video" }).disabled).toBe(true))
+    fireEvent.click(screen.getByRole("button", { name: "Clear search and filters" }))
+    await waitFor(() => expect(screen.getByRole("button", { name: "Jump to Scene 02" }).getAttribute("data-looped")).toBe("false"))
+  })
+  it("keeps the scenes panel simple and never seeks from scrolling", async () => {
+    const node = await openWorkspace()
+    const panel = screen.getByLabelText("Scene inspector")
+    expect(within(panel).queryByRole("searchbox")).toBeNull()
+    expect(within(panel).queryByRole("switch")).toBeNull()
+    expect(screen.queryByText("Find a moment")).toBeNull()
+    expect(screen.queryByRole("button", { name: "Show current scene in list" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "Inspect current scene evidence" })).toBeNull()
+    fireEvent.scroll(screen.getByLabelText("Scrollable scenes"))
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
     expect(node.currentTime).toBe(0)
+    fireEvent.click(screen.getByRole("button", { name: "Select Scene 02 at 00:10" }))
+    expect(node.currentTime).toBe(10)
   })
-  it("filters assigned dialogue, anonymous characters, and unidentified faces", async () => {
+  it("uses one frame toggle with face boxes always enabled", async () => {
+    const node = await openWorkspace()
+    fireEvent.click(screen.getByRole("button", { name: "Toggle saved frame" }))
+    expect(node.hidden).toBe(true)
+    expect(screen.queryByRole("button", { name: "Toggle face boxes" })).toBeNull()
+    const image = document.querySelector<HTMLImageElement>(".media-stage .face-frame img")!
+    Object.defineProperty(image, "naturalWidth", { value: 1280 })
+    Object.defineProperty(image, "naturalHeight", { value: 720 })
+    fireEvent.load(image)
+    expect(screen.getByRole("button", { name: "Filter scenes for character_001" })).toBeTruthy()
+    fireEvent.click(screen.getByRole("button", { name: "Toggle saved frame" }))
+    expect(node.hidden).toBe(false)
+  })
+  it("shows portraits, conditional scene detail groups, and no empty dialogue", async () => {
     await openWorkspace()
-    const list = screen.getByLabelText("Scrollable scenes")
-    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "Hello" } })
-    expect(within(list).getAllByRole("button")).toHaveLength(1)
-    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "" } })
-    await userEvent.click(screen.getByRole("tab", { name: /^Unidentified/ }))
-    expect(within(list).getAllByRole("button")).toHaveLength(1)
-    expect(within(list).getByRole("button", { name: "Select Scene 02 at 00:10" })).toBeTruthy()
-    await userEvent.click(screen.getByRole("tab", { name: /^All/ }))
-    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "character_001" } })
-    expect(within(list).getAllByRole("button")).toHaveLength(1)
-    await userEvent.click(screen.getByRole("tab", { name: "Frame" }))
-    expect(screen.getByRole("switch", { name: "Show detected face boxes" }).getAttribute("aria-checked")).toBe("true")
-    expect(document.querySelectorAll("video")).toHaveLength(1)
+    const presence = screen.getByLabelText("People in current scene")
+    expect(within(presence).getByRole("img").getAttribute("src")).toContain("faces/character_001.jpg")
+    expect(presence.querySelector(".character-identity-label")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Select Scene 02 at 00:10" }))
+    await waitFor(() => expect(within(screen.getByLabelText("People in current scene")).getByRole("img").getAttribute("src")).toContain("frames/1.jpg"))
+    const crop = within(screen.getByLabelText("People in current scene")).getByRole("img")
+    Object.defineProperty(crop, "naturalWidth", { value: 1280 }); Object.defineProperty(crop, "naturalHeight", { value: 720 }); fireEvent.load(crop)
+    expect(crop.style.width).not.toBe("")
+    await waitFor(() => expect(screen.queryByLabelText("Scene dialogue")).toBeNull())
+    fireEvent.click(screen.getByRole("button", { name: "Select Scene 03 at 00:20" }))
+    await waitFor(() => expect(screen.queryByLabelText("People in current scene")).toBeNull())
+    expect(screen.queryByLabelText("People evidence")).toBeNull()
+  })
+  it("shows scene, characters and dialogue in separate context cards", async () => {
+    await openWorkspace()
+    const summary = screen.getByLabelText("Scene summary")
+    const people = screen.getByLabelText("People evidence")
+    const dialogue = screen.getByLabelText("Scene dialogue")
+    expect(summary.classList.contains("context-card")).toBe(true)
+    expect(people.classList.contains("context-card")).toBe(true)
+    expect(dialogue.classList.contains("context-card")).toBe(true)
+    expect(screen.getByLabelText("People in current scene").closest(".scene-info")).toBeTruthy()
+    expect(summary).not.toBe(people)
+    expect(people).not.toBe(dialogue)
+  })
+  it("does not leave context cards hidden after a rapid return to the original scene", async () => {
+    await openWorkspace()
+    fireEvent.click(screen.getByRole("button", { name: "Jump to Scene 02" }))
+    fireEvent.click(screen.getByRole("button", { name: "Jump to Scene 01" }))
+    await waitFor(() => expect(screen.getByLabelText("Current scene info").getAttribute("data-changing")).toBe("false"))
+    expect(within(screen.getByLabelText("Scene summary")).getByText("A person in the desert.")).toBeTruthy()
+  })
+  it("shows processing measurements instead of the face chart and filters character scenes", async () => {
+    const node = await openWorkspace()
+    await userEvent.click(screen.getByRole("button", { name: "Analysis overview" }))
+    await screen.findByText("$0.0123")
+    expect(screen.getByText("API recording span")).toBeTruthy()
+    expect(screen.queryByText("Faces across the video")).toBeNull()
+    expect(HTMLMediaElement.prototype.pause).toHaveBeenCalled()
+    await userEvent.click(screen.getByRole("button", { name: "Explore unknown" }))
+    await waitFor(() => expect(node.currentTime).toBe(10))
+    expect(within(screen.getByLabelText("Scene thumbnails")).getAllByRole("button")).toHaveLength(1)
+  })
+  it("focuses the player search with slash and clears filters using Escape", async () => {
+    await openWorkspace()
+    fireEvent.keyDown(document, { key: "/" })
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("searchbox")))
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "desert" } })
+    fireEvent.keyDown(screen.getByRole("searchbox"), { key: "Escape" })
+    expect(screen.getByRole<HTMLInputElement>("searchbox").value).toBe("")
+  })
+  it("escapes markup and literal metacharacters when highlighting", () => {
+    const view = render(<Highlight text={'<img src=x> [test]'} query="[test]" />)
+    expect(view.container.querySelector("img")).toBeNull()
+    expect(view.container.querySelector("mark")?.textContent).toBe("[test]")
   })
   it("reports unavailable local data without crashing", async () => {
     vi.mocked(fetch).mockResolvedValue({ ok: false, status: 500 } as Response)
     render(<App />)
     expect((await screen.findByRole("alert")).textContent).toContain("HTTP 500")
+  })
+})
+
+describe("visible timeline positions", () => {
+  it("maps the combined timeline across non-contiguous source scenes", () => {
+    const queue = playbackRanges([scenes[0], scenes[2]])
+    expect(playbackDuration(queue)).toBe(20)
+    expect(sourceAtPosition(queue, 10)).toBe(20)
+    expect(sourceAtPosition(queue, 15)).toBe(25)
+    expect(positionAtSource(queue, 25)).toBe(15)
+    expect(positionAtSource(queue, 15)).toBe(10)
+    expect(sourceAtPosition([], 0)).toBeNull()
   })
 })

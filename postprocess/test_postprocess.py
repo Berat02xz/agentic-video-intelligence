@@ -60,6 +60,44 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual(headers["Content-Type"], "video/mp4")
         self.assertEqual(headers["Accept-Ranges"], "bytes")
 
+    def test_diagnostics_report_saved_measurements_without_exposing_records(self):
+        with TemporaryDirectory(dir=self.root) as temporary:
+            folder = Path(temporary)
+            (folder / "analysis").mkdir()
+            (folder / "manifest.json").write_text(json.dumps({"api_key": "private-value", "stages": {
+                "scenes": {"status": "completed", "duration_seconds": 1.25},
+                "faces": {"status": "completed", "duration_seconds": 2.75},
+            }}), encoding="utf-8")
+            (folder / "analysis" / "scenes_analysis.json").write_text(json.dumps({
+                "summary": {"known_estimated_cost_usd": 0, "input_tokens": 123, "output_tokens": 45},
+                "frames": [{"requested_model": "test-model", "response_id": "private-response", "attempts": [
+                    {"mode": "immediate", "recorded_at": "2026-11-08T10:00:00+00:00"},
+                    {"mode": "immediate", "recorded_at": "2026-11-08T10:00:10+00:00"},
+                ]}],
+            }), encoding="utf-8")
+            status, _, body = self.request(f"/api/videos/{folder.name}/diagnostics")
+            data = json.loads(body)
+            self.assertEqual(status, 200)
+            self.assertEqual(data["local_processing_seconds"], 4)
+            self.assertEqual(data["analysis_recording_span_seconds"], 10)
+            self.assertEqual(data["estimated_cost_usd"], 0)
+            self.assertEqual(data["input_tokens"], 123)
+            self.assertEqual(data["attempts"], 2)
+            self.assertEqual(data["model"], "test-model")
+            self.assertNotIn(b"private-", body)
+
+    def test_missing_diagnostics_remain_unknown_instead_of_zero(self):
+        status, _, body = self.request("/api/videos/example/diagnostics")
+        data = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertIsNone(data["estimated_cost_usd"])
+        self.assertIsNone(data["local_processing_seconds"])
+        self.assertIsNone(data["analysis_recording_span_seconds"])
+
+    def test_diagnostics_reject_traversal_and_missing_projects(self):
+        for path in ["/api/videos/%2e%2e/diagnostics", "/api/videos/missing/diagnostics"]:
+            self.assertEqual(self.request(path)[0], 404)
+
     def test_head_has_no_body(self):
         status, headers, body = self.request(method="HEAD")
         self.assertEqual(status, 200)
