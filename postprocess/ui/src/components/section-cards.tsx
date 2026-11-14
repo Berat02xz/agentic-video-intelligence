@@ -10,7 +10,7 @@ export function SectionCards({ scenes }: { scenes: Scene[] }) {
   const faces = scenes.flatMap(scene => scene.source.faces)
   const matched = faces.filter(face => face.character_id).length
   const items = [
-    { label: "Analyzed scenes", value: scenes.length, icon: Film, detail: `${completed}/${scenes.length} ready / ${formatTime(scenes.at(-1)?.source.scene_end_time || 0)}` },
+    { label: "Scenes", value: scenes.length, icon: Film, detail: `${completed}/${scenes.length} analyzed / ${formatTime(scenes.at(-1)?.source.scene_end_time || 0)}` },
     { label: "Characters", value: characters, icon: Users, detail: "Distinct anonymous character IDs" },
     { label: "Transcript passages", value: passages, icon: MessageSquareText, detail: "Unique passages across scenes" },
     { label: "Matched faces", value: faces.length ? `${Math.round(matched / faces.length * 100)}%` : "—", icon: ScanFace, detail: `${matched} of ${faces.length} saved detections` },

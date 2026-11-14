@@ -1,15 +1,16 @@
-import { useRef, useState, type RefObject } from "react"
+import { memo, useRef, useState, type RefObject } from "react"
 import { createPortal } from "react-dom"
 import { Pause, Play, ScanFace, Volume2, VolumeX } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { useTimelinePlayback } from "@/hooks/use-timeline-playback"
 import { FaceFrame } from "@/components/face-frame"
+import { SettingsPlaybackControl } from "@/components/settings-playback-control"
 import { formatTime, mediaUrl, type Face, type Scene, type Video } from "@/lib/video"
 
 import type { SeekRequest } from "@/lib/playback"
 export type { SeekRequest } from "@/lib/playback"
-export interface PlaybackHosts { play: HTMLElement | null; time: HTMLElement | null; actions: HTMLElement | null }
+export interface PlaybackHosts { play: HTMLElement | null; time: HTMLElement | null; actions: HTMLElement | null; preview?: HTMLElement | null }
 interface Props {
   video: Video
   scenes: Scene[]
@@ -28,7 +29,7 @@ interface Props {
   mediaRef?: RefObject<HTMLVideoElement | null>
 }
 
-export function VideoPlayer({ video, scenes, timelineScenes = scenes, loopSceneId, scene, mode, autoplay, fit = false, seekRequest,
+export const VideoPlayer = memo(function VideoPlayer({ video, scenes, timelineScenes = scenes, loopSceneId, scene, mode, autoplay, fit = false, seekRequest,
   onMode, onTime, onFace, onDuration, controlsHosts, mediaRef }: Props) {
   const localPlayer = useRef<HTMLVideoElement>(null)
   const player = mediaRef || localPlayer
@@ -62,6 +63,7 @@ export function VideoPlayer({ video, scenes, timelineScenes = scenes, loopSceneI
     </div>
     {mode === "frame" && scene && <div className="frame-caption"><span>Saved frame · {formatTime(scene.source.frame_timestamp, true)}</span><span>{scene.source.faces.length} face{scene.source.faces.length === 1 ? "" : "s"} detected</span></div>}
     {controls}
+    <SettingsPlaybackControl host={controlsHosts?.preview} playing={playing} disabled={!src || !duration} onToggle={playback.toggle} notice={notice} />
 
   </Card>
-}
+})

@@ -71,13 +71,6 @@ def next_stage(folder: Path) -> str | None:
     scenes = read_record(folder, "scenes.json").get("scenes") or []
     if stages.get("scenes", {}).get("status") != "completed" or not scenes:
         return "scenes"
-    for scene in scenes:
-        if not scene.get("frames"):
-            return "scenes"
-        for frame in scene["frames"]:
-            path = (folder / frame.get("path", "")).resolve()
-            if not path.is_relative_to(folder.resolve()) or not path.is_file() or path.stat().st_size == 0:
-                return "scenes"
     transcript = read_record(folder, "transcript.json")
     if stages.get("transcription", {}).get("status") not in {"completed", "skipped"} or transcript.get("status") not in {"completed", "skipped"}:
         return "transcription"
@@ -90,9 +83,8 @@ def next_stage(folder: Path) -> str | None:
 
 def public_status(folder: Path) -> dict | None:
     state = read_record(folder, STATUS_FILE)
-    upcoming = next_stage(folder)
     if state.get("status") not in ACTIVE | {"waiting", "completed", "partial", "failed", "interrupted"}:
-        if upcoming is None:
+        if next_stage(folder) is None:
             return None
         if not read_record(folder, "manifest.json"):
             return None
@@ -112,6 +104,7 @@ def public_status(folder: Path) -> dict | None:
         except ImportError:
             state.update(status="interrupted", message="Processing setup is incomplete.")
     phase = state.get("phase") if state.get("phase") in PHASES else "queued"
+    upcoming = next_stage(folder)
     result = {"status": state["status"], "phase": phase, "label": LABELS[phase],
               "message": state.get("message", ""), "updated_at": state.get("updated_at"),
               "completed_phases": [item for item in state.get("completed_phases", []) if item in PHASES],
@@ -124,6 +117,10 @@ def public_status(folder: Path) -> dict | None:
     done, total = state.get("done"), state.get("total")
     if (type(done) in {int, float} and type(total) in {int, float} and math.isfinite(done) and math.isfinite(total) and 0 <= done <= total and total > 0):
         result.update(done=done, total=total, progress=round(done / total, 4))
+    for key in ("scene_count", "transcript_count"):
+        count = state.get(key)
+        if type(count) is int and count >= 0:
+            result[key] = count
     return result
 
 
@@ -139,11 +136,19 @@ class Progress:
             if previous not in {"queued", "inspection", "ready"}:
                 self.state["completed_phases"] = list(dict.fromkeys([*self.state.get("completed_phases", []), previous]))
             self.state.update(phase=phase, done=None, total=None)
+            if phase == "scenes":
+                self.state.setdefault("scene_count", 1)
+            elif phase == "transcription":
+                self.state.setdefault("transcript_count", 0)
 
     def consume(self, line: str):
         before = dict(self.state)
         if match := re.search(r"Video: ([\d.]+)s", line):
             self.duration = float(match[1])
+        if match := re.search(r"Detected:\s*(\d+)", line):
+            self.state["scene_count"] = int(match[1]) + 1  # Detected cuts split the initial scene.
+        if match := re.search(r"Transcribed through [\d.]+ seconds \((\d+) segments\)", line):
+            self.state["transcript_count"] = int(match[1])
         steps = {"[1/7]": "inspection", "[2/7]": "inspection", "[3/7]": "scenes", "[4/7]": "faces",
                  "[5/7]": "audio", "[6/7]": "transcription", "[7/7]": "saving"}
         for token, phase in steps.items():
@@ -151,6 +156,7 @@ class Progress:
                 self.phase(phase)
         if match := re.search(r"Saved frame (\d+)/(\d+)", line):
             self.phase("frames"); self.state.update(done=int(match[1]), total=int(match[2]))
+            self.state["scene_count"] = int(match[2])
         elif match := re.search(r"Faces (\d+)/(\d+)", line):
             self.phase("faces"); self.state.update(done=int(match[1]), total=int(match[2]))
         elif match := re.search(r"Transcribed through ([\d.]+) seconds", line):
@@ -251,6 +257,10 @@ class ProcessingJobs:
                 if upcoming == stage or (upcoming and STAGES.index(upcoming) < STAGES.index(stage)):
                     raise RuntimeError("The stage did not produce complete outputs.")
                 progress.phase(stage)
+                if stage == "scenes":
+                    state["scene_count"] = len(read_record(folder, "scenes.json").get("scenes") or [])
+                elif stage == "transcription":
+                    state["transcript_count"] = len(read_record(folder, "transcript.json").get("segments") or [])
                 state.update(status="waiting", done=1, total=1, message="")
             else:
                 snapshot = read_record(folder, "analysis/scenes_analysis.json").get("summary") or {}

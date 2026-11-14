@@ -2,7 +2,8 @@ import type { AccentTheme, Scene, Video } from "./video"
 
 export const DEFAULT_ACCENT = "#eef080"
 export const ACCENT_SAMPLES = 20
-const VERSION = "ct20-v1"
+// Include the palette-voting revision so previously cached results are resampled.
+const VERSION = "ct20-v1:palette2"
 export interface PaletteColor { r: number; g: number; b: number; proportion: number }
 export interface AccentPlan { kind: "frames" | "video"; frames: Scene[]; sourceKey: string; expected: number }
 
@@ -65,8 +66,11 @@ export function hslHex(hue: number, saturation: number, lightness: number) {
 export function chooseProjectAccent(palettes: PaletteColor[][]): string {
   const points = palettes.flatMap((palette, frame) => palette.flatMap(color => {
     const value = hsl(color)
-    if (value.saturation < .13 || value.lightness < .12 || value.lightness > .88 || color.proportion <= 0) return []
-    return [{ ...value, frame, weight: Math.sqrt(color.proportion) * value.saturation ** .75 }]
+    const chroma = Math.max(color.r, color.g, color.b) - Math.min(color.r, color.g, color.b)
+    // Dark color grading is still color. Removing it favors tiny warm highlights
+    // over a film's dominant green/blue shadows. Reject near-black noise instead.
+    if (value.saturation < .13 || value.lightness < .035 || value.lightness > .88 || chroma < 8 || color.proportion <= 0) return []
+    return [{ ...value, frame, weight: color.proportion ** .75 * value.saturation ** .75 }]
   }))
   if (!points.length) return "#d2d5cb"
   const distance = (a: number, b: number) => Math.min(Math.abs(a - b), 360 - Math.abs(a - b))
@@ -74,7 +78,7 @@ export function chooseProjectAccent(palettes: PaletteColor[][]): string {
   for (const point of points) {
     const frames = new Map<number, number>()
     for (const other of points) if (distance(point.hue, other.hue) <= 24) frames.set(other.frame, Math.min(1, (frames.get(other.frame) || 0) + other.weight))
-    const coverage = frames.size / Math.max(1, palettes.length)
+    const coverage = [...frames.values()].filter(weight => weight >= .05).length / Math.max(1, palettes.length)
     const score = [...frames.values()].reduce((sum, weight) => sum + weight, 0) * (.25 + .75 * coverage ** 1.3)
     if (score > best) { best = score; winner = point }
   }

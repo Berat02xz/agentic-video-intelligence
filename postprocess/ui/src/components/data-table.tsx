@@ -13,15 +13,20 @@ export function DataTable({ scenes, videoId, references, onCharacter }: {
   scenes: Scene[]; videoId: string; references: Map<string, string>; onCharacter: (id: string) => void
 }) {
   const [sortByCount, setSortByCount] = useState(true)
-  const rows = useMemo(() => {
-    const ids = [...new Set(scenes.flatMap(characterIds))]
-    if (scenes.some(hasUnknown)) ids.push("unknown")
-    return ids.map(id => {
-      const appearances = scenes.filter(scene => id === "unknown" ? hasUnknown(scene) : characterIds(scene).includes(id))
-      return { id, count: appearances.length, first: appearances[0]?.source.scene_start_time || 0,
-        coverage: Math.round(appearances.length / scenes.length * 100) }
-    }).sort((a, b) => sortByCount ? b.count - a.count || a.id.localeCompare(b.id) : a.id.localeCompare(b.id))
-  }, [scenes, sortByCount])
+  const coverage = useMemo(() => {
+    const appearances = new Map<string, { id: string; count: number; first: number }>()
+    for (const scene of scenes) {
+      const ids = characterIds(scene)
+      if (hasUnknown(scene)) ids.push("unknown")
+      for (const id of ids) {
+        const row = appearances.get(id)
+        if (row) row.count++
+        else appearances.set(id, { id, count: 1, first: scene.source.scene_start_time })
+      }
+    }
+    return [...appearances.values()].map(row => ({ ...row, coverage: Math.round(row.count / scenes.length * 100) }))
+  }, [scenes])
+  const rows = useMemo(() => [...coverage].sort((a, b) => sortByCount ? b.count - a.count || a.id.localeCompare(b.id) : a.id.localeCompare(b.id)), [coverage, sortByCount])
   return <Card className="analytics-characters">
     <CardHeader><CardTitle>Character coverage</CardTitle></CardHeader>
     <CardContent><div className="character-coverage-scroll" role="region" tabIndex={0} aria-label="Character coverage rows">

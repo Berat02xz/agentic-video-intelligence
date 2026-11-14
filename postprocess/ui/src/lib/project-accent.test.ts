@@ -41,6 +41,12 @@ describe("automatic project accents", () => {
     expect(r).toBeGreaterThan(g); expect(g).toBeGreaterThan(b)
     expect(chooseProjectAccent([[color(15, 15, 15, .8), color(230, 230, 230, .2)]])).toBe("#d2d5cb")
   })
+  it("retains dark color grading instead of selecting small warm highlights in every frame", () => {
+    const palettes = Array.from({ length: 20 }, () => [color(12, 22, 13, .7), color(45, 72, 49, .15), color(130, 88, 65, .05), color(4, 4, 7, .1)])
+    const result = chooseProjectAccent(palettes)
+    const [r, g, b] = [1, 3, 5].map(offset => parseInt(result.slice(offset, offset + 2), 16))
+    expect(g).toBeGreaterThan(r * 1.2); expect(g).toBeGreaterThan(b * 1.2)
+  })
   it("keeps every generated hue readable on the canvas and its button labels readable", () => {
     for (let hue = 0; hue < 360; hue += 5) {
       const accent = hslHex(hue, .78, .70)

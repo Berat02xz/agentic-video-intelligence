@@ -42,6 +42,7 @@ class IngestionTests(unittest.TestCase):
         progress.consume("[6/7] Transcribing speech")
         progress.consume("Transcribed through 30.0 seconds (4 segments)")
         self.assertEqual(state["done"] / state["total"], .25)
+        self.assertEqual(state["transcript_count"], 4)
         progress.consume("[3/4] 8 frames need requests; 2 cached")
         progress.consume("Analyzing frame 1/8: scene_0001")
         self.assertEqual(state["done"], 2)
@@ -79,9 +80,9 @@ class IngestionTests(unittest.TestCase):
         (self.folder / "analysis/scenes_analysis.json").write_text('{"summary":{"status":"completed"}}')
         calls = []
         manager = ProcessingJobs(self.root, lambda *args: calls.append(args))
-        manager.start(self.folder, self.source, "scenes"); manager.close()
+        result = manager.start(self.folder, self.source, "scenes"); manager.close()
         self.assertEqual(calls, [])
-        self.assertEqual(public_status(self.folder)["status"], "completed")
+        self.assertEqual(result["status"], "completed")
 
     def test_each_stage_requires_a_distinct_click_and_api_cannot_be_skipped_to(self):
         calls = []
@@ -116,6 +117,7 @@ class IngestionTests(unittest.TestCase):
         progress.consume("Detected: 784 | Progress:  36%|###6 | 70804/196069 [09:55, 89frames/s]")
         self.assertEqual(state["done"], 70804)
         self.assertEqual(state["total"], 196069)
+        self.assertEqual(state["scene_count"], 785)
         progress.consume("Detected: 784 | Progress:  36%|###6 | 70813/196069 [09:55, 89frames/s]")
         self.assertEqual(state["done"], 70813)
 

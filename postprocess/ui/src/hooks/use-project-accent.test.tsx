@@ -61,4 +61,25 @@ describe("project accent lifecycle", () => {
     expect(save).not.toHaveBeenCalled()
     expect(localStorage.getItem("video-context-accent:a")).toBeNull()
   })
+  it("recomputes obsolete cached colors after switching to extracted frames in another project", async () => {
+    const save = vi.fn().mockResolvedValue(undefined)
+    vi.mocked(extractProjectAccent).mockResolvedValue(theme("#80d897"))
+    const hook = renderHook(({ project, ready }: { project: Video; ready: boolean }) => useProjectAccent(project, scenes, ready, save), {
+      initialProps: { project: { ...video, accent_theme: theme("#e1b36d") }, ready: true },
+    })
+    hook.rerender({ project: { ...video, video_id: "b", accent_theme: { ...theme("#e1b36d"), source_key: "ct20-v1:frames:old" } }, ready: false })
+    expect(extractProjectAccent).not.toHaveBeenCalled()
+    hook.rerender({ project: { ...video, video_id: "b", accent_theme: { ...theme("#e1b36d"), source_key: "ct20-v1:frames:old" } }, ready: true })
+    await waitFor(() => expect(save).toHaveBeenCalledWith("b", theme("#80d897"), expect.any(AbortSignal)))
+    expect(document.documentElement.style.getPropertyValue("--primary")).toBe("#80d897")
+  })
+  it("allows an explicit resample even when a complete server cache exists", async () => {
+    const save = vi.fn().mockResolvedValue(undefined)
+    vi.mocked(extractProjectAccent).mockResolvedValue(theme("#80d897"))
+    const hook = renderHook(() => useProjectAccent({ ...video, accent_theme: theme("#e1b36d") }, scenes, true, save))
+    act(() => hook.result.current.recompute())
+    await waitFor(() => expect(hook.result.current.color).toBe("#80d897"))
+    expect(extractProjectAccent).toHaveBeenCalledTimes(1)
+    expect(hook.result.current.samples).toBe(20)
+  })
 })
