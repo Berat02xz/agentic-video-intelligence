@@ -15,6 +15,9 @@ export function useTimelinePlayback({ player, scenes, loopSceneId, mode, autopla
   const [playing, setPlaying] = useState(false)
   const [notice, setNotice] = useState("")
   const isPlaying = useRef(false)
+  const allowPlay = useRef(true)
+  const autoplayPending = useRef(autoplay)
+  const playOnVideoMode = useRef(false)
   const playRequest = useRef(0)
   const pendingSeek = useRef(0)
   const boundaryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -38,12 +41,21 @@ export function useTimelinePlayback({ player, scenes, loopSceneId, mode, autopla
     if (node && node.readyState >= 1 && Math.abs(node.currentTime - time) > END_EPSILON / 2) node.currentTime = time
     publish(time)
   }
-  function pause() { playRequest.current++; clearBoundary(); isPlaying.current = false; setPlaying(false); player.current?.pause() }
+  function pause(cancelAutoplay = true) { if (cancelAutoplay) autoplayPending.current = false; allowPlay.current = false; playOnVideoMode.current = false; playRequest.current++; clearBoundary(); isPlaying.current = false; setPlaying(false); player.current?.pause() }
   function play() {
-    if (!ranges.length || !player.current) return
+    autoplayPending.current = false
+    if (!ranges.length || !player.current || mode !== "video" || document.hidden) return
     const request = ++playRequest.current
+    const node = player.current
+    allowPlay.current = true
     isPlaying.current = true; setPlaying(true)
-    player.current.play().catch(() => { if (request === playRequest.current) { pause(); setNotice("Press play to start playback.") } })
+    node.play().then(() => {
+      // A delayed play promise must not undo a newer pause or panel transition.
+      if (request !== playRequest.current && !allowPlay.current) node.pause()
+    }).catch(() => { if (request === playRequest.current) { pause(); setNotice("Press play to start playback.") } })
+  }
+  function startAutoplay() {
+    if (autoplayPending.current && autoplay && mode === "video" && ranges.length && player.current && player.current.readyState >= 1) play()
   }
   function stopAtEnd() {
     const last = ranges.at(-1)
@@ -87,22 +99,22 @@ export function useTimelinePlayback({ player, scenes, loopSceneId, mode, autopla
   function toggle() {
     if (mode === "inactive" || !ranges.length) return
     if (isPlaying.current) { pause(); return }
-    onMode("video")
     const time = player.current?.currentTime ?? pendingSeek.current
     if (!ranges.some(range => time >= range.start && time < range.end - END_EPSILON * 2)) {
       move((ranges.find(range => range.start > time) || ranges[0]).start)
     }
-    play()
+    if (mode === "video") play()
+    else { playOnVideoMode.current = true; onMode("video") }
   }
   actions.current = { tick, schedule, toggle }
 
   useEffect(() => {
     const node = player.current
-    return () => { playRequest.current++; isPlaying.current = false; clearBoundary(); node?.pause(); node?.removeAttribute("src"); node?.load() }
+    return () => { playRequest.current++; allowPlay.current = false; isPlaying.current = false; clearBoundary(); node?.pause(); node?.removeAttribute("src"); node?.load() }
   }, [player])
   useEffect(() => {
     clearBoundary()
-    if (!ranges.length) { pause(); return }
+    if (!ranges.length) { pause(false); return }
     const time = player.current && player.current.readyState >= 1 ? player.current.currentTime : pendingSeek.current
     if (!ranges.some(range => time >= range.start && time < range.end - END_EPSILON / 2)) move(ranges[0].start)
     schedule()
@@ -122,14 +134,15 @@ export function useTimelinePlayback({ player, scenes, loopSceneId, mode, autopla
   }, [seekRequest])
   useEffect(() => {
     if (mode !== "video") pause()
-    else if (autoplay && ranges.length) play()
+    else if (playOnVideoMode.current) { playOnVideoMode.current = false; play() }
+    else startAutoplay()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, autoplay])
+  }, [mode, autoplay, ranges])
   useEffect(() => {
     const keyboard = (event: KeyboardEvent) => {
       if ((event.code !== "Space" && event.key !== " ") || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return
-      if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable], [role="combobox"]')) return
-      if (document.querySelector('[role="menu"], [role="listbox"]')) return
+      if (event.target instanceof Element && event.target.closest('button, input, textarea, select, [contenteditable], [role="combobox"]')) return
+      if (document.querySelector('[role="menu"], [role="listbox"], [data-project-menu][data-open="true"], [data-character-web][data-state="open"]')) return
       event.preventDefault(); if (!event.repeat) actions.current?.toggle()
     }
     const hidden = () => { if (document.hidden) pause() }
@@ -160,13 +173,18 @@ export function useTimelinePlayback({ player, scenes, loopSceneId, mode, autopla
       if (!node) return
       if (Number.isFinite(node.duration)) setSourceDuration(node.duration)
       node.currentTime = Math.min(pendingSeek.current, node.duration || pendingSeek.current)
-      if (mode === "video" && autoplay) play()
+      startAutoplay()
     },
     onTimeUpdate() { tick(); schedule() },
     onSeeked() { tick(); schedule() },
-    onPlay() { isPlaying.current = true; setPlaying(true); setNotice(""); tick(); schedule() },
-    onPause() { playRequest.current++; clearBoundary(); isPlaying.current = false; setPlaying(false) },
-    onEnded() { if (looping && ranges.length) { move(ranges[0].start); play() } else stopAtEnd() },
+    onPlay() { if (!allowPlay.current || mode !== "video" || document.hidden) { pause(); return }; autoplayPending.current = false; isPlaying.current = true; setPlaying(true); setNotice(""); tick(); schedule() },
+    onPause() {
+      const node = player.current
+      // Native playback emits pause before ended; retain loop intent for ended.
+      if (node && (!node.paused || (node.ended && allowPlay.current))) return
+      autoplayPending.current = false; allowPlay.current = false; playRequest.current++; clearBoundary(); isPlaying.current = false; setPlaying(false)
+    },
+    onEnded() { if (!isPlaying.current || mode !== "video") return; if (looping && ranges.length) { move(ranges[0].start); play() } else stopAtEnd() },
     onWaiting: clearBoundary, onPlaying: schedule,
   }
 }

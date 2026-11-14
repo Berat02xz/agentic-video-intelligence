@@ -1,5 +1,6 @@
 import { useRef, useState, type RefObject } from "react"
-import { Pause, Play, ScanFace, Search, Volume2, VolumeX, X } from "lucide-react"
+import { createPortal } from "react-dom"
+import { Pause, Play, ScanFace, Volume2, VolumeX } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { useTimelinePlayback } from "@/hooks/use-timeline-playback"
@@ -8,6 +9,7 @@ import { formatTime, mediaUrl, type Face, type Scene, type Video } from "@/lib/v
 
 import type { SeekRequest } from "@/lib/playback"
 export type { SeekRequest } from "@/lib/playback"
+export interface PlaybackHosts { play: HTMLElement | null; time: HTMLElement | null; actions: HTMLElement | null }
 interface Props {
   video: Video
   scenes: Scene[]
@@ -21,46 +23,40 @@ interface Props {
   onMode: (mode: string) => void
   onTime: (time: number) => void
   onFace: (face: Face) => void
-  query?: string
-  onQuery?: (value: string) => void
-  searchRef?: RefObject<HTMLInputElement | null>
-  resultCount?: number
-  totalCount?: number
-  filtered?: boolean
-  onReset?: () => void
+  onDuration?: (duration: number) => void
+  controlsHosts?: PlaybackHosts
+  mediaRef?: RefObject<HTMLVideoElement | null>
 }
 
 export function VideoPlayer({ video, scenes, timelineScenes = scenes, loopSceneId, scene, mode, autoplay, fit = false, seekRequest,
-  onMode, onTime, onFace, query = "", onQuery, searchRef, resultCount, totalCount, filtered, onReset }: Props) {
-  const player = useRef<HTMLVideoElement>(null)
+  onMode, onTime, onFace, onDuration, controlsHosts, mediaRef }: Props) {
+  const localPlayer = useRef<HTMLVideoElement>(null)
+  const player = mediaRef || localPlayer
   const [muted, setMuted] = useState(true)
   const src = mediaUrl(video.video_id, video.source_path)
   const playback = useTimelinePlayback({ player, scenes: timelineScenes, loopSceneId, mode, autoplay, seekRequest, onMode, onTime })
   const { time, duration, playing, notice } = playback
 
-  const controls = <CardContent className="canvas-playback">
-      <div className="transport-row">
-        <Button size="icon-sm" variant="default" className="play-button" aria-label={playing ? "Pause video" : "Play video"} title={playing ? "Pause video" : "Play video"} disabled={!src || !duration} onClick={playback.toggle}>{playing ? <Pause /> : <Play />}</Button>
-        <span className="player-time whitespace-nowrap tabular-nums">{formatTime(time)} <span className="text-muted-foreground">/ {formatTime(duration)}</span></span>
-        <div className="ml-auto flex items-center gap-0.5 pl-1">
+  const playControl = <Button size="icon-sm" variant="default" className="play-button" aria-label={playing ? "Pause video" : "Play video"} title={playing ? "Pause video" : "Play video"} disabled={!src || !duration} onClick={playback.toggle}>{playing ? <Pause /> : <Play />}</Button>
+  const timeControl = <span className="player-time whitespace-nowrap tabular-nums" aria-label="Playback time">{formatTime(time)} <span className="text-muted-foreground">/ {formatTime(duration)}</span></span>
+  const secondaryControls = <div className="player-actions">
           <Button size="icon-sm" variant="ghost" aria-label={muted ? "Enable audio" : "Mute audio"} title={muted ? "Enable audio" : "Mute audio"} onClick={() => setMuted(!muted)}>{muted ? <VolumeX /> : <Volume2 />}</Button>
-          <Button size="icon-sm" variant="ghost" aria-label="Toggle saved frame" title="Saved frame" aria-pressed={mode === "frame"} disabled={!scene} onClick={() => onMode(mode === "frame" ? "video" : "frame")}><ScanFace /></Button>
+          <Button size="icon-sm" variant="ghost" aria-label="Toggle saved frame" title="Saved frame" aria-pressed={mode === "frame"} disabled={!scene?.source.frame_path} onClick={() => onMode(mode === "frame" ? "video" : "frame")}><ScanFace /></Button>
         </div>
-        <div className="player-search"><Search /><input ref={searchRef} type="search" value={query} onChange={event => onQuery?.(event.target.value)} placeholder="Search video..." aria-label="Search video"
-          onKeyDown={event => { if (event.key === "Escape" && filtered) { event.stopPropagation(); onReset?.() } }} />
-          {filtered && <><span className="search-result-count" aria-live="polite">{resultCount} / {totalCount}</span><Button variant="ghost" size="icon-xs" aria-label="Clear search and filters" onClick={onReset}><X /></Button></>}
-        </div>
-      </div>
-      {notice && <p className="playback-notice" role="status">{notice}</p>}
-    </CardContent>
+  const playbackNotice = notice && <p className="playback-notice" role="status">{notice}</p>
+  const controls = controlsHosts ? <>
+    {controlsHosts.play && createPortal(playControl, controlsHosts.play)}
+    {controlsHosts.time && createPortal(timeControl, controlsHosts.time)}
+    {controlsHosts.actions && createPortal(<>{secondaryControls}{playbackNotice}</>, controlsHosts.actions)}
+  </> : <CardContent className="canvas-playback"><div className="transport-row">{playControl}{timeControl}{secondaryControls}</div>{playbackNotice}</CardContent>
 
   return <Card className="canvas-preview" data-fit={fit}>
     <div className="media-stage">
       <video ref={player} src={src} poster={mediaUrl(video.video_id, scenes[0]?.source.frame_path)} className="size-full object-contain" hidden={mode === "frame"} muted={muted} playsInline preload="metadata"
         aria-label="Source video" onPlay={playback.onPlay} onPause={playback.onPause}
-        onLoadedMetadata={playback.onLoadedMetadata} onTimeUpdate={playback.onTimeUpdate} onSeeked={playback.onSeeked}
+        onLoadedMetadata={event => { playback.onLoadedMetadata(); onDuration?.(event.currentTarget.duration) }} onTimeUpdate={playback.onTimeUpdate} onSeeked={playback.onSeeked}
         onEnded={playback.onEnded} onWaiting={playback.onWaiting} onPlaying={playback.onPlaying}
-        onError={() => playback.setNotice("Source video unavailable. Use the frame toggle to inspect the saved image.")} />
+        onError={() => playback.setNotice(video.has_analysis === false ? "This video could not be played. Try an MP4 (H.264) or WebM video." : "Source video unavailable. Use the frame toggle to inspect the saved image.")} />
       {mode === "frame" && scene && <FaceFrame videoId={video.video_id} scene={scene} boxes onFace={onFace} presentation={fit ? "fit" : "fill"} />}
       {mode === "video" && !src && <div className="absolute inset-0 grid place-content-center p-6 text-center text-sm text-neutral-400">Original video unavailable. Saved frames are still available.</div>}
     </div>

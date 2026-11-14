@@ -297,6 +297,12 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(load_json(folder / "manifest.json")["stages"]["faces"]["status"], "completed")
         self.assertEqual(load_json(folder / "scenes.json")["scenes"][0]["frames"][0]["faces"], [])
 
+    def test_web_upload_keeps_original_filename_when_preprocessing_its_stored_source(self):
+        folder, source, _ = register_video(self.source, self.output)
+        save_json(folder / "manifest.json", {"original_filename": "My uploaded film.mp4", "source_path": source.name, "uploaded": True})
+        process_video(source, self.output)
+        self.assertEqual(load_json(folder / "manifest.json")["original_filename"], "My uploaded film.mp4")
+
     def test_skip_faces_clears_previous_frame_mappings(self):
         folder = self.run_pipeline()
         document = load_json(folder / "scenes.json")
@@ -323,6 +329,29 @@ class PipelineTests(unittest.TestCase):
         self.mocks["detect_scenes"].assert_called_once()
         self.mocks["extract_audio"].assert_called_once()
         self.mocks["transcribe_audio"].assert_called_once()
+
+    def test_manual_stages_stop_between_scenes_transcription_and_faces(self):
+        folder = self.run_pipeline(stage="scenes")
+        self.mocks["detect_scenes"].assert_called_once()
+        self.mocks["process_faces"].assert_not_called()
+        self.mocks["extract_audio"].assert_not_called()
+        self.mocks["transcribe_audio"].assert_not_called()
+        self.run_pipeline(stage="transcription")
+        self.mocks["detect_scenes"].assert_called_once()
+        self.mocks["transcribe_audio"].assert_called_once()
+        self.mocks["process_faces"].assert_not_called()
+        self.assertEqual(load_json(folder / "scenes.json")["scenes"][0]["transcript_text"], "Hello")
+        self.run_pipeline(stage="faces")
+        self.mocks["process_faces"].assert_called_once()
+        self.mocks["transcribe_audio"].assert_called_once()
+        self.assertEqual(load_json(folder / "scenes.json")["scenes"][0]["transcript_text"], "Hello")
+        self.assertEqual(load_json(folder / "manifest.json")["status"], "completed")
+
+    def test_manual_faces_cannot_run_before_transcription(self):
+        self.run_pipeline(stage="scenes")
+        with self.assertRaisesRegex(ValueError, "transcription first"):
+            self.run_pipeline(stage="faces")
+        self.mocks["process_faces"].assert_not_called()
 
     def test_changed_threshold_rebuilds_scenes_but_reuses_transcript(self):
         self.run_pipeline()

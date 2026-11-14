@@ -2,10 +2,11 @@ import { useEffect, useId, useRef, useState, type ComponentType, type ReactNode 
 import { Activity, Braces, Film, Info, MapPin, MessageSquareText, Package, Pin, PinOff, Type, Users } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Highlight } from "@/components/highlight"
+import { ContextWords } from "@/components/context-words"
 import { SceneAvatars } from "@/components/scene-characters"
 import { formatTime, sceneName, scenePeople, type Scene } from "@/lib/video"
 
-interface Props { scene: Scene; query: string; videoId: string; references: Map<string, string>; onCharacter: (id: string) => void }
+interface Props { scene: Scene; query: string; videoId: string; references: Map<string, string>; onCharacter: (id: string) => void; onSearch: (word: string) => void }
 function ContextCard({ title, icon: Icon, children, label, meta, className = "" }: {
   title: string; icon: ComponentType<{ className?: string }>; children: ReactNode; label?: string; meta?: ReactNode; className?: string
 }) {
@@ -13,7 +14,7 @@ function ContextCard({ title, icon: Icon, children, label, meta, className = "" 
 }
 
 /** Context cards crossfade between scenes; supporting details only expand on hover/focus. */
-export function SceneInfo({ scene, query, videoId, references, onCharacter }: Props) {
+export function SceneInfo({ scene, query, videoId, references, onCharacter, onSearch }: Props) {
   const [shown, setShown] = useState(scene)
   const [changing, setChanging] = useState(false)
   const [pinned, setPinned] = useState(false)
@@ -51,24 +52,24 @@ export function SceneInfo({ scene, query, videoId, references, onCharacter }: Pr
         <Button variant="ghost" size="icon-sm" className="context-pin" aria-label={pinned ? "Unpin scene details" : "Pin scene details"}
           title={pinned ? "Unpin details" : "Keep details open"} aria-pressed={pinned} aria-controls={detailsId} onClick={() => setPinned(!pinned)}>{pinned ? <PinOff /> : <Pin />}</Button>
       </div>}>
-        {summary && <p className="scene-info-summary"><Highlight text={query.trim() ? summary : brief} query={query} /></p>}
+        {summary && <p className="scene-info-summary"><ContextWords text={query.trim() ? summary : brief} query={query} onSearch={onSearch} /></p>}
       </ContextCard>
       {people.length > 0 && <ContextCard title="Characters" icon={Users} label="People evidence" meta={<span>{people.length}</span>}>
         <SceneAvatars scene={shown} videoId={videoId} references={references} onCharacter={onCharacter} />
       </ContextCard>}
       {dialogue.length > 0 && <ContextCard title="Dialogue" icon={MessageSquareText} label="Scene dialogue" className="context-dialogue">
-        <p><Highlight text={dialogueText} query={query} /></p>
+        <p><ContextWords text={dialogueText} query={query} onSearch={onSearch} /></p>
       </ContextCard>}
       <div id={detailsId} className="scene-info-extra" aria-label="Additional scene details">
-        {summaryDetails && <ContextCard title="Scene details" icon={Info}><p><Highlight text={summaryDetails} query={query} /></p></ContextCard>}
+        {summaryDetails && <ContextCard title="Scene details" icon={Info}><p><ContextWords text={summaryDetails} query={query} onSearch={onSearch} /></p></ContextCard>}
         {people.some(person => person.observation) && <ContextCard title="Character details" icon={Users}>
           <div className="context-character-details">{people.map(person => person.observation && <div key={person.key}>
             <h3><Highlight text={person.characterId?.replace("character_", "Character ") || "Unidentified"} query={query} /></h3>
-            <p><Highlight text={[person.observation.appearance, person.observation.facial_expression, person.observation.apparent_emotion, ...(person.observation.actions || [])].filter(Boolean).join(" ")} query={query} /></p>
+            <p><ContextWords text={[person.observation.appearance, person.observation.facial_expression, person.observation.apparent_emotion, ...(person.observation.actions || [])].filter(Boolean).join(" ")} query={query} onSearch={onSearch} /></p>
           </div>)}</div>
         </ContextCard>}
-        {dialogueText.length > 180 && <ContextCard title="Full dialogue" icon={MessageSquareText}><p><Highlight text={dialogueText} query={query} /></p></ContextCard>}
-        {groups.filter(group => group.values.length).map(group => <ContextCard key={group.label} title={group.label} icon={group.icon}><p><Highlight text={group.values.join("; ")} query={query} /></p></ContextCard>)}
+        {dialogueText.length > 180 && <ContextCard title="Full dialogue" icon={MessageSquareText}><p><ContextWords text={dialogueText} query={query} onSearch={onSearch} /></p></ContextCard>}
+        {groups.filter(group => group.values.length).map(group => <ContextCard key={group.label} title={group.label} icon={group.icon}><p><ContextWords text={group.values.join("; ")} query={query} onSearch={onSearch} /></p></ContextCard>)}
         <ContextCard title="Raw data" icon={Braces}><details className="scene-raw"><summary>Inspect scene JSON</summary><pre><Highlight text={JSON.stringify(shown, null, 2)} query={query} /></pre></details></ContextCard>
       </div>
     </div>
