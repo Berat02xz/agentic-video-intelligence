@@ -36,6 +36,21 @@ npm --prefix postprocess/ui run dev
 
 Open the local URL printed by Vite. It reloads frontend changes and proxies video and API requests to the Python server. See [postprocess/README.md](postprocess/README.md) for the dashboard views, structure, and checks.
 
+## Video storage and cleanup
+
+`Videos/` is an optional input folder, ignored by Git. It is not required to run the dashboard. Both CLI registration and dashboard uploads save an independent source copy in `data/<video_id>/source.<extension>`, alongside the project's manifests and processing results. The dashboard uses that registered copy for playback and later processing.
+
+You can delete an input video, or the entire `Videos/` folder, once every video you want to keep has a complete registered copy. Compare SHA-256 hashes before removing an original:
+
+```powershell
+Get-FileHash -LiteralPath ".\Videos\example.mp4" -Algorithm SHA256
+Get-FileHash -LiteralPath ".\data\<video_id>\source.mp4" -Algorithm SHA256
+```
+
+Replace the example paths with your actual input and registered source; both hashes should match. Unregistered files in `Videos/` have no saved copy and must be kept or backed up separately. Keep the `data/` project folders: they contain the sources needed for playback, extracted evidence, and saved API results. If you selected a custom output root, check that location instead. Local media and results are ignored by Git, so a Git checkout does not restore them.
+
+After deleting the input, use `data/<video_id>` for frame analysis and Batch collection, or pass `data/<video_id>/source.<extension>` to preprocessing when resuming local stages. Commands pointing to the deleted input path will fail. You can find the video ID in its folder name under `data/`.
+
 ## GitHub repository description
 
 > AI-powered video understanding and semantic search using transcripts, visual analysis, and MCP tools to answer questions with timestamped evidence.
@@ -507,21 +522,26 @@ The API project needs billing enabled, available quota, and access to the select
 
 ### Run on the preprocessed trailer
 
-Run from the repository root. The original video's contents identify its existing preprocessing directory. You can also pass `data/<video_id>` directly. Use `--data-dir` if preprocessing used a different output root.
+Run from the repository root. Preprocess an input file once, then use the resulting project directory for analysis. The commands below use the included local trailer's content ID; replace it with the ID printed by preprocessing for another video. An existing project does not need the original input file or another preprocessing run. Use the appropriate project path if preprocessing used a different output root.
 
 ```powershell
-# Prepare all frames locally; no key or API requests are needed.
+# First registration only: skip if this video already has preprocessing results.
 .\.venv\Scripts\python.exe -m preprocessing.process_video ".\Videos\Dune_ 3_Trailer.mp4"
-.\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --dry-run
+
+# Use the registered project even after deleting Videos/.
+$videoProject = ".\data\9547015fe8dbe1820bd79e7c0c300339ab350320fd8905df02d3aa3c2c1a1e8d"
+
+# Prepare API images locally; no key or API requests are needed.
+.\.venv\Scripts\python.exe -m process.analyze_frames $videoProject --dry-run
 
 # Small paid pilot: analyze the first three frames immediately.
-.\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --mode immediate --limit 3
+.\.venv\Scripts\python.exe -m process.analyze_frames $videoProject --mode immediate --limit 3
 
 # Submit the remaining frames using the cheaper asynchronous Batch API.
-.\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --mode batch
+.\.venv\Scripts\python.exe -m process.analyze_frames $videoProject --mode batch
 
 # Check the saved Batch jobs and import available terminal results.
-.\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --mode collect
+.\.venv\Scripts\python.exe -m process.analyze_frames $videoProject --mode collect
 ```
 
 Batch mode submits and exits; it does not hold your terminal open for up to 24 hours. Repeat `--mode collect` later. A Batch's output is imported when it completes, fails, expires, or is cancelled; partial successes are preserved. `collect` reads the saved request selection/settings, so it also works if preprocessing files changed after submission.
