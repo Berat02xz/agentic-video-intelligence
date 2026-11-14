@@ -116,8 +116,6 @@ def process_video(
             LOGGER.info("Video: %.1fs, %dx%d, %.3f fps, audio=%s", metadata["duration"],
                         metadata["width"], metadata["height"], metadata["frame_rate"], metadata["has_audio"])
 
-            LOGGER.info("[3/7] Detecting scenes and saving representative frames")
-
             def prepare_scenes():
                 scenes = detect_scenes(stored_source, threshold, min_scene_seconds)
                 scenes = extract_scene_frames(stored_source, scenes, folder)
@@ -127,23 +125,27 @@ def process_video(
                 return result, artifacts, "scenes.json"
 
             if stage in {"all", "scenes"}:
+                LOGGER.info("[3/7] Detecting scenes and saving representative frames")
                 scene_result = run_stage("scenes", {
                     "threshold": threshold, "min_scene_seconds": min_scene_seconds,
                 }, prepare_scenes)
             else:
+                LOGGER.info("Loading saved scenes")
                 if manifest["stages"].get("scenes", {}).get("status") != "completed":
                     raise ValueError("Complete scene detection first.")
                 scene_result = load_json(folder / "scenes.json")
 
             def finish_stage():
-                manifest.update(status="completed" if manifest["stages"].get("faces", {}).get("status") == "completed" and manifest["stages"].get("transcription", {}).get("status") in {"completed", "skipped"} else "partial", current_stage=None, updated_at=datetime.now(timezone.utc).isoformat())
+                stages = manifest["stages"]
+                complete = stages.get("faces", {}).get("status") == "completed" and stages.get("transcription", {}).get("status") in {"completed", "skipped"}
+                manifest.update(status="completed" if complete else "partial", current_stage=None,
+                                updated_at=datetime.now(timezone.utc).isoformat())
                 save_json(manifest_path, manifest)
                 LOGGER.info("Stage complete: %s. Waiting for the next explicit action.", stage)
                 return folder
 
             if stage == "scenes":
                 return finish_stage()
-
 
             if stage in {"all", "faces"}:
                 if stage == "faces" and manifest["stages"].get("transcription", {}).get("status") not in {"completed", "skipped"}:

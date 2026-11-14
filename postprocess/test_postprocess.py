@@ -60,6 +60,24 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual(headers["Content-Type"], "video/mp4")
         self.assertEqual(headers["Accept-Ranges"], "bytes")
 
+    def test_local_frames_are_available_before_api_analysis(self):
+        folder = self.root / "prepared"
+        folder.mkdir(exist_ok=True)
+        (folder / "source.mp4").write_bytes(self.video)
+        (folder / "manifest.json").write_text(json.dumps({"source_path": "source.mp4", "stages": {"scenes": {"status": "completed"}}, "metadata": {"width": 320, "height": 180}}))
+        (folder / "scenes.json").write_text(json.dumps({"scenes": [{"scene_id": "scene_0001", "start_time": 0, "end_time": 10, "frames": [{"timestamp": 5, "path": "frames/scene_0001.jpg"}]}]}))
+        code, _, body = self.request("/api/videos/prepared/scenes")
+        self.assertEqual(code, 200)
+        scene = json.loads(body)["frames"][0]
+        self.assertEqual(scene["status"], "prepared")
+        self.assertEqual(scene["source"]["frame_path"], "frames/scene_0001.jpg")
+        self.assertEqual(scene["source"]["faces"], [])
+        self.assertEqual(scene["source"]["dialogue_context"], [])
+        _, _, library = self.request("/api/videos")
+        project = next(video for video in json.loads(library)["videos"] if video["video_id"] == "prepared")
+        self.assertTrue(project["has_scenes"])
+        self.assertFalse(project["has_analysis"])
+
     def test_upload_persists_a_playable_project_without_fabricating_analysis(self):
         status, _, body = self.request("/api/videos", method="POST", body=self.video,
                                        headers={"X-Filename": "My%20film.mp4", "Content-Type": "application/octet-stream"})

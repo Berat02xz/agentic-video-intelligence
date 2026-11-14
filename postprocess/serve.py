@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from .diagnostics import project_diagnostics
-from .ingestion import ProcessingJobs, public_status
+from .ingestion import ProcessingJobs, public_status, read_record
 
 LOGGER = logging.getLogger(__name__)
 VIEWER_DIR = Path(__file__).resolve().parent
@@ -72,6 +72,25 @@ def stored_video(folder: Path) -> Path | None:
         return None
 
 
+def preview_snapshot(folder: Path) -> dict:
+    """Present extracted frames in the viewer's scene format before API analysis."""
+    transcript = read_record(folder, "transcript.json").get("segments") or []
+    segments = {item["segment_id"]: item for item in transcript if isinstance(item, dict) and "segment_id" in item}
+    metadata = read_record(folder, "manifest.json").get("metadata") or {}
+    frames = []
+    for scene in read_record(folder, "scenes.json").get("scenes") or []:
+        frame = next(iter(scene.get("frames") or []), None)
+        if not frame:
+            continue
+        dialogue = [segments[key] for key in scene.get("transcript_segment_ids", []) if key in segments]
+        frames.append({"status": "prepared", "source": {
+            "scene_id": scene["scene_id"], "scene_start_time": scene["start_time"], "scene_end_time": scene["end_time"],
+            "frame_timestamp": frame["timestamp"], "frame_path": frame["path"], "faces": frame.get("faces") or [],
+            "dialogue_context": [{key: segment.get(key) for key in ("segment_id", "start_time", "end_time", "text")} for segment in dialogue],
+        }, "image": {"path": frame["path"], "width": metadata.get("width"), "height": metadata.get("height")}})
+    return {"frames": frames}
+
+
 def byte_range(header: str, size: int) -> tuple[int, int]:
     """Parse a single inclusive byte range, including open-ended and suffix ranges."""
     match = re.fullmatch(r"bytes=(\d*)-(\d*)", header.strip())
@@ -104,6 +123,12 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 self.send_ui_file(path)
             elif path == "/api/videos":
                 self.send_json({"videos": self.list_videos()})
+            elif match := re.fullmatch(r"/api/videos/([A-Za-z0-9_-]{1,128})/scenes", path):
+                folder = (self.data_dir / match[1]).resolve()
+                if not folder.is_relative_to(self.data_dir) or not stored_video(folder):
+                    self.send_error(404)
+                    return
+                self.send_json(preview_snapshot(folder))
             elif match := re.fullmatch(r"/api/videos/([A-Za-z0-9_-]{1,128})/status", path):
                 folder = (self.data_dir / match[1]).resolve()
                 if not folder.is_relative_to(self.data_dir) or not folder.is_dir() or not stored_video(folder):
@@ -293,10 +318,14 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     LOGGER.warning("Cannot read title from %s; using the video ID", manifest)
             source = stored_video(folder.resolve())
             metadata = project_metadata(folder)
+            prepared = read_record(folder, "scenes.json").get("scenes") or []
+            stages = read_record(folder, "manifest.json").get("stages") or {}
+            has_scenes = bool(prepared) and stages.get("scenes", {}).get("status") == "completed"
             videos.append({"video_id": folder.name, "title": str(title),
                            "source_path": source.name if source else None,
                            "has_characters": (folder / "characters.json").is_file(),
                            "has_analysis": (folder / "analysis" / "scenes_analysis.json").is_file(),
+                           "has_scenes": has_scenes, "scene_count": len(prepared) if has_scenes else 0,
                            "project_name": metadata.get("project_name"),
                            "accent_theme": metadata.get("accent_theme"),
                            "processing": public_status(folder)})

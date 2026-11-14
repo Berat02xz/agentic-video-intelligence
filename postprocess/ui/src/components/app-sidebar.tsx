@@ -1,5 +1,5 @@
-import { useRef, useState } from "react"
-import { BarChart3, Clapperboard, Users } from "lucide-react"
+import { memo, useRef, useState } from "react"
+import { BarChart3, Clapperboard, Settings2, Users } from "lucide-react"
 import { Popover } from "radix-ui"
 import { CharacterWeb } from "@/components/character-web"
 import { Button } from "@/components/ui/button"
@@ -11,7 +11,7 @@ interface Props {
   onView: (view: string) => void; onCharacter: (id: string) => void
   onInspector: (panel: string, anchor?: HTMLElement) => void
 }
-export function AppSidebar({ videoId, references, view, characters, inspector, scenes, onView, onCharacter, onInspector }: Props) {
+export const AppSidebar = memo(function AppSidebar({ videoId, references, view, characters, inspector, scenes, onView, onCharacter, onInspector }: Props) {
   const [charactersOpen, setCharactersOpen] = useState(false)
   const characterPanel = useRef<HTMLDivElement>(null)
   return <aside className="floating-rail" aria-label="Workspace navigation">
@@ -26,6 +26,7 @@ export function AppSidebar({ videoId, references, view, characters, inspector, s
         </Popover.Content></Popover.Portal>
       </Popover.Root>
       <Tooltip><TooltipTrigger asChild><Button variant="ghost" className="canvas-tool" data-active={view === "overview"} aria-label="Analysis overview" aria-pressed={view === "overview"} onClick={() => onView(view === "overview" ? "explorer" : "overview")}><BarChart3 /></Button></TooltipTrigger><TooltipContent side="right">Analysis overview</TooltipContent></Tooltip>
+      <Tooltip><TooltipTrigger asChild><Button variant="ghost" className="canvas-tool" data-active={view === "settings"} aria-label="Settings" aria-pressed={view === "settings"} onClick={() => onView(view === "settings" ? "explorer" : "settings")}><Settings2 /></Button></TooltipTrigger><TooltipContent side="right">Settings</TooltipContent></Tooltip>
     </nav>
   </aside>
-}
+})

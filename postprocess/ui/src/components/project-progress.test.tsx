@@ -1,21 +1,53 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { SiteHeader } from "./site-header"
 import type { ProcessingStatus, Video } from "@/lib/video"
 
-const status: ProcessingStatus = { status: "running", phase: "transcription", label: "Transcribing speech", done: 30, total: 120, progress: .25 }
+vi.mock("thinking-orbs", () => ({ ThinkingOrb: () => <canvas aria-hidden="true" /> }))
+beforeEach(() => vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: false, addEventListener() {}, removeEventListener() {} }))))
+
+const status: ProcessingStatus = { status: "running", phase: "transcription", label: "Transcribing speech", done: 30, total: 120, progress: .25, transcript_count: 4 }
 const video: Video = { video_id: "test", title: "Film.mp4", has_characters: false, source_path: "source.mp4", processing: status }
-afterEach(() => { cleanup(); vi.useRealTimers() })
-function props() { return { videos: [video], videoId: "test", onVideo: vi.fn(), onUpload: vi.fn(), onRename: vi.fn(), onResume: vi.fn().mockResolvedValue(undefined) } }
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals() })
+function props() { return { videos: [video], videoId: "test", onVideo: vi.fn(), onUpload: vi.fn(), onRename: vi.fn(), onResume: vi.fn().mockResolvedValue(undefined),
+  search: { query: "", onQuery: vi.fn(), searchRef: { current: null }, resultCount: 3, totalCount: 3, filtered: false, onReset: vi.fn(), onPlayHost: vi.fn(), onTimeHost: vi.fn(), onActionsHost: vi.fn() } } }
 
 describe("live project bar", () => {
+  it("keeps adding a project inside the disclosure, including an empty workspace", () => {
+    render(<SiteHeader {...props()} videos={[]} videoId="" />)
+    expect(screen.queryByRole("button", { name: "Upload video" })).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Select project" }))
+    expect(screen.getByRole("button", { name: "Upload video" }).closest(".project-expansion")?.getAttribute("aria-hidden")).toBe("false")
+    fireEvent.keyDown(document, { key: "Escape" })
+    expect(screen.queryByRole("button", { name: "Upload video" })).toBeNull()
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Select project" }))
+  })
+  it("replaces search with processing and restores the query when the stage waits", () => {
+    const initial = props()
+    const onActivityChange = vi.fn()
+    const search = { ...initial.search, query: "desert" }
+    const view = render(<SiteHeader {...initial} search={search} onActivityChange={onActivityChange} videos={[{ ...video, processing: null }]} loading />)
+    expect(onActivityChange).toHaveBeenLastCalledWith(false)
+    view.rerender(<SiteHeader {...initial} search={search} onActivityChange={onActivityChange} />)
+    expect(onActivityChange).toHaveBeenLastCalledWith(true)
+    expect(screen.queryByRole("searchbox")).toBeNull()
+    expect(document.querySelector(".search-play")?.hasAttribute("hidden")).toBe(true)
+    expect(screen.getByRole("group", { name: "Project processing status" }).querySelector(".project-activity")).toBeTruthy()
+    view.rerender(<SiteHeader {...initial} search={search} onActivityChange={onActivityChange} videos={[{ ...video, processing: { ...status, status: "waiting", next_stage: "faces" } }]} />)
+    expect(onActivityChange).toHaveBeenLastCalledWith(false)
+    expect((screen.getByRole("searchbox") as HTMLInputElement).value).toBe("desert")
+    expect(document.querySelector(".search-play")?.hasAttribute("hidden")).toBe(false)
+    expect(initial.onResume).not.toHaveBeenCalled()
+  })
   it("shows real voice and analysis progress, then returns to the project title after completion", () => {
     vi.useFakeTimers()
     const initial = props()
     const view = render(<SiteHeader {...initial} />)
     expect(screen.getByText("Transcribing speech")).toBeTruthy()
-    expect(screen.getByText("30 / 120s")).toBeTruthy()
+    expect(screen.getByText("4 transcripts")).toBeTruthy()
+    expect(screen.getByText("25%")).toBeTruthy()
     expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("25")
+    expect(document.querySelector(".project-progress-track")).toBeNull()
     fireEvent.click(screen.getByRole("button", { name: "Select project" }))
     expect(screen.queryByText("Voice")).toBeNull()
     expect(screen.getByRole("button", { name: "Open Film" })).toBeTruthy()
@@ -23,7 +55,8 @@ describe("live project bar", () => {
     expect(screen.getByText("9 / 20")).toBeTruthy()
     expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("45")
     view.rerender(<SiteHeader {...initial} videos={[{ ...video, processing: { ...status, status: "completed", phase: "ready", label: "Ready", progress: 1 } }]} />)
-    expect(screen.getByText("Ready")).toBeTruthy()
+    expect(screen.queryByText("Ready")).toBeNull()
+    expect(screen.getByRole("searchbox", { name: "Search video" })).toBeTruthy()
     act(() => vi.advanceTimersByTime(4500))
     expect(within(screen.getByRole("button", { name: "Select project" })).getByText("Film")).toBeTruthy()
     expect(screen.queryByRole("progressbar")).toBeNull()
@@ -34,9 +67,9 @@ describe("live project bar", () => {
     expect(screen.getByRole("progressbar").hasAttribute("aria-valuenow")).toBe(false)
     view.rerender(<SiteHeader {...initial} videos={[{ ...video, processing: { ...status, status: "failed", message: "Speech recognition could not finish." } }]} />)
     fireEvent.click(screen.getByRole("button", { name: "Select project" }))
-    expect(screen.getByRole("button", { name: "Resume processing" }).getAttribute("title")).toBe("Speech recognition could not finish.")
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Resume processing" })))
-    expect(initial.onResume).toHaveBeenCalledWith("test")
+    expect(screen.getByRole("button", { name: "Transcribe audio" }).getAttribute("title")).toBe("Speech recognition could not finish.")
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Transcribe audio" })))
+    expect(initial.onResume).toHaveBeenCalledWith("test", "transcription")
   })
   it("places Start processing beside the project title and replaces the title with progress only after starting", async () => {
     const initial = props()
@@ -47,7 +80,7 @@ describe("live project bar", () => {
     expect(screen.queryByRole("progressbar")).toBeNull()
     expect(screen.getByRole("button", { name: "Select project" }).textContent).toContain("Film")
     fireEvent.click(screen.getByRole("button", { name: "Select project" }))
-    const start = screen.getByRole("button", { name: "Start processing" })
+    const start = screen.getByRole("button", { name: "Detect scenes" })
     expect(start.closest(".project-menu-row")?.querySelector(".project-menu-title")?.textContent).toBe("Film")
     expect(screen.queryByText("Ready to process")).toBeNull()
     expect(document.querySelector(".project-progress-details, .project-step-list")).toBeNull()
@@ -55,10 +88,28 @@ describe("live project bar", () => {
     expect(screen.getByText("Starting processing…")).toBeTruthy()
     fireEvent.click(start)
     expect(initial.onResume).toHaveBeenCalledTimes(1)
+    expect(initial.onResume).toHaveBeenCalledWith("test", "scenes")
     await act(async () => { view.rerender(<SiteHeader {...initial} />); finish() })
     expect(screen.getByText("Transcribing speech")).toBeTruthy()
     expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("25")
     expect(screen.getByRole("button", { name: "Select project" }).getAttribute("aria-expanded")).toBe("false")
+  })
+  it("waits after each stage and offers only the next explicit action beside the title", () => {
+    vi.useFakeTimers()
+    const initial = props()
+    const view = render(<SiteHeader {...initial} />)
+    view.rerender(<SiteHeader {...initial} videos={[{ ...video, processing: { ...status, status: "waiting", phase: "scenes", stage: "scenes", next_stage: "transcription", action_label: "Transcribe audio", label: "Scenes ready", progress: 1 } }]} />)
+    expect(screen.queryByText("Scenes ready")).toBeNull()
+    expect(screen.getByRole("searchbox")).toBeTruthy()
+    act(() => vi.advanceTimersByTime(4500))
+    expect(screen.queryByRole("progressbar")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Select project" }))
+    expect(screen.getByRole("button", { name: "Transcribe audio" })).toBeTruthy()
+    view.rerender(<SiteHeader {...initial} videos={[{ ...video, processing: { ...status, status: "waiting", phase: "transcription", next_stage: "faces", action_label: "Build face bank", label: "Transcript ready" } }]} />)
+    expect(screen.getByRole("button", { name: "Build face bank" })).toBeTruthy()
+    view.rerender(<SiteHeader {...initial} videos={[{ ...video, processing: { ...status, status: "waiting", phase: "faces", next_stage: "analysis", action_label: "Send to API", label: "Face bank ready" } }]} />)
+    expect(screen.getByRole("button", { name: "Send to API" })).toBeTruthy()
+    expect(initial.onResume).not.toHaveBeenCalled()
   })
   it("fills the same pill with transferred-byte progress during upload", async () => {
     let finish!: () => void
@@ -70,7 +121,9 @@ describe("live project bar", () => {
     act(() => report({ loaded: 25, total: 100, progress: .25 }))
     expect(screen.getByText("Uploading video")).toBeTruthy()
     expect(screen.getByText("25%")).toBeTruthy()
-    expect(screen.getByRole("progressbar").closest(".project-pill")).toBeTruthy()
+    expect(screen.getByRole("progressbar").closest(".workspace-search")).toBeTruthy()
+    expect(screen.queryByRole("searchbox")).toBeNull()
+    expect(screen.getByRole("button", { name: "Select project" }).textContent).toContain("Film")
     await act(async () => finish())
   })
 })
