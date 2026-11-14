@@ -31,6 +31,7 @@ def process_video(
     skip_transcription: bool = False, force: bool = False, vad_filter: bool = True,
     vad_threshold: float = DEFAULT_VAD_THRESHOLD,
     skip_faces: bool = False, face_settings: FaceSettings | None = None,
+    stage: str = "all",
 ) -> Path:
     """Process a local file and return its output directory, resuming saved stages."""
     source = Path(source).resolve()
@@ -45,6 +46,8 @@ def process_video(
     if device not in {"cpu", "cuda"}:
         raise ValueError("Device must be 'cpu' or 'cuda'.")
     validate_vad_threshold(vad_threshold)
+    if stage not in {"all", "scenes", "transcription", "faces"}:
+        raise ValueError("Unknown preprocessing stage.")
     face_settings = face_settings or FaceSettings()
     face_settings.validate()
 
@@ -65,10 +68,11 @@ def process_video(
                 manifest = load_json(manifest_path)
             else:
                 manifest = {"pipeline_version": PIPELINE_VERSION, "stages": {}}
+            original_filename = manifest.get("original_filename", source.name)
             if manifest.get("pipeline_version") != PIPELINE_VERSION:
                 manifest = {"pipeline_version": PIPELINE_VERSION, "stages": {}}
             manifest.update({
-                "video_id": video_id, "original_filename": source.name,
+                "video_id": video_id, "original_filename": original_filename if source == stored_source else source.name,
                 "source_path": stored_source.name, "status": "processing", "error": None,
                 "current_stage": "inspection",
                 "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -122,29 +126,50 @@ def process_video(
                 artifacts = ["scenes.json"] + [frame["path"] for scene in scenes for frame in scene["frames"]]
                 return result, artifacts, "scenes.json"
 
-            scene_result = run_stage("scenes", {
-                "threshold": threshold, "min_scene_seconds": min_scene_seconds,
-            }, prepare_scenes)
-
-            LOGGER.info("[4/7] Detecting faces and matching anonymous characters")
-            # Face processing has its own per-frame checkpoint; interrupted runs reuse it.
-            manifest["current_stage"] = "faces"
-            manifest["stages"]["faces"] = {"status": "running", "settings": asdict(face_settings)}
-            save_json(manifest_path, manifest)
-            if skip_faces:
-                face_result = None
-                manifest["stages"]["faces"]["status"] = "skipped"
-                LOGGER.info("Skipping face matching: requested_by_user")
+            if stage in {"all", "scenes"}:
+                scene_result = run_stage("scenes", {
+                    "threshold": threshold, "min_scene_seconds": min_scene_seconds,
+                }, prepare_scenes)
             else:
-                started = time.monotonic()
-                face_result = process_faces(scene_result["scenes"], folder, settings=face_settings, force=force)
-                manifest["stages"]["faces"].update(
-                    status="completed", result_path="characters.json",
-                    duration_seconds=round(time.monotonic() - started, 3),
-                )
-            attach_faces(scene_result["scenes"], face_result)
-            save_json(folder / "scenes.json", scene_result)
-            save_json(manifest_path, manifest)
+                if manifest["stages"].get("scenes", {}).get("status") != "completed":
+                    raise ValueError("Complete scene detection first.")
+                scene_result = load_json(folder / "scenes.json")
+
+            def finish_stage():
+                manifest.update(status="completed" if manifest["stages"].get("faces", {}).get("status") == "completed" and manifest["stages"].get("transcription", {}).get("status") in {"completed", "skipped"} else "partial", current_stage=None, updated_at=datetime.now(timezone.utc).isoformat())
+                save_json(manifest_path, manifest)
+                LOGGER.info("Stage complete: %s. Waiting for the next explicit action.", stage)
+                return folder
+
+            if stage == "scenes":
+                return finish_stage()
+
+
+            if stage in {"all", "faces"}:
+                if stage == "faces" and manifest["stages"].get("transcription", {}).get("status") not in {"completed", "skipped"}:
+                    raise ValueError("Complete transcription first.")
+                LOGGER.info("[4/7] Detecting faces and matching anonymous characters")
+                # Face processing has its own per-frame checkpoint; interrupted runs reuse it.
+                manifest["current_stage"] = "faces"
+                manifest["stages"]["faces"] = {"status": "running", "settings": asdict(face_settings)}
+                save_json(manifest_path, manifest)
+                if skip_faces:
+                    face_result = None
+                    manifest["stages"]["faces"]["status"] = "skipped"
+                    LOGGER.info("Skipping face matching: requested_by_user")
+                else:
+                    started = time.monotonic()
+                    face_result = process_faces(scene_result["scenes"], folder, settings=face_settings, force=force)
+                    manifest["stages"]["faces"].update(
+                        status="completed", result_path="characters.json",
+                        duration_seconds=round(time.monotonic() - started, 3),
+                    )
+                attach_faces(scene_result["scenes"], face_result)
+                save_json(folder / "scenes.json", scene_result)
+                save_json(manifest_path, manifest)
+
+            if stage == "faces":
+                return finish_stage()
 
             LOGGER.info("[5/7] Extracting audio")
             if metadata["has_audio"]:
@@ -183,7 +208,7 @@ def process_video(
             scene_result["scenes"] = match_transcript_to_scenes(scene_result["scenes"], transcript)
             save_json(folder / "scenes.json", scene_result)
             manifest.update({
-                "status": "partial" if metadata["has_audio"] and skip_transcription else "completed",
+                "status": "partial" if (metadata["has_audio"] and skip_transcription) or (stage == "transcription" and manifest["stages"].get("faces", {}).get("status") != "completed") else "completed",
                 "current_stage": None, "updated_at": datetime.now(timezone.utc).isoformat(),
             })
             save_json(manifest_path, manifest)
@@ -215,6 +240,7 @@ def main() -> int:
     parser.add_argument("--model", default="small", help="Whisper model name or local model directory")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--language", help="Language code, e.g. en or mk; omit to detect automatically")
+    parser.add_argument("--stage", choices=["all", "scenes", "transcription", "faces"], default="all", help="Run only one stage and stop; default runs the full CLI pipeline")
     parser.add_argument("--skip-transcription", action="store_true")
     parser.add_argument("--skip-faces", action="store_true", help="Skip local character matching")
     parser.add_argument("--face-detection-score", type=float, default=0.6, help="SCRFD detection confidence threshold")
@@ -240,7 +266,7 @@ def main() -> int:
             args.video, args.output_dir, threshold=args.threshold,
             min_scene_seconds=args.min_scene_seconds, model_name=args.model,
             device=args.device, language=args.language,
-            skip_transcription=args.skip_transcription, force=args.force, vad_filter=not args.no_vad,
+            stage=args.stage, skip_transcription=args.skip_transcription, force=args.force, vad_filter=not args.no_vad,
             vad_threshold=args.vad_threshold,
             skip_faces=args.skip_faces, face_settings=FaceSettings(
                 detection_score=args.face_detection_score,

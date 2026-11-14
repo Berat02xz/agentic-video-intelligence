@@ -1,18 +1,21 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { AlertCircle, Film, X } from "lucide-react"
+import { AlertCircle, Film } from "lucide-react"
 import { AppSidebar } from "@/components/app-sidebar"
 import { SiteHeader } from "@/components/site-header"
 import { SceneBrowser } from "@/components/scene-browser"
 import { SceneTimeline } from "@/components/scene-timeline"
 import { SceneInfo } from "@/components/scene-info"
+import { WorkspaceSearch } from "@/components/workspace-search"
 import { VideoPlayer, type SeekRequest } from "@/components/video-player"
+import { useProjectAccent } from "@/hooks/use-project-accent"
+import { useProcessingStatus } from "@/hooks/use-processing-status"
+import { uploadVideoFile, type UploadProgress } from "@/lib/upload-video"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Button } from "@/components/ui/button"
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Skeleton } from "@/components/ui/skeleton"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { characterIds, hasUnknown, mediaUrl, prepareScenes, readJson, sceneAtTime, sceneFields,
-  type Face, type Registry, type Scene, type Snapshot, type Video } from "@/lib/video"
+  type AccentTheme, type Face, type ProcessingStatus, type Registry, type Scene, type Snapshot, type Video } from "@/lib/video"
 
 const AnalysisOverview = lazy(() => import("@/components/analysis-overview"))
 type Preferences = { theme: string; autoplay: boolean }
@@ -42,11 +45,17 @@ export default function App() {
   const [seekRequest, setSeekRequest] = useState<SeekRequest | null>(null)
   const [mode, setMode] = useState("video")
   const [query, setQuery] = useState("")
-  const [character, setCharacter] = useState("")
+  const [characters, setCharacters] = useState<string[]>([])
   const [scope, setScope] = useState("all")
   const [loading, setLoading] = useState(true)
+  const [loadedProjectId, setLoadedProjectId] = useState("")
   const [error, setError] = useState("")
+  const [playHost, setPlayHost] = useState<HTMLDivElement | null>(null)
+  const [timeHost, setTimeHost] = useState<HTMLDivElement | null>(null)
+  const [actionsHost, setActionsHost] = useState<HTMLDivElement | null>(null)
+  const controlsHosts = useMemo(() => ({ play: playHost, time: timeHost, actions: actionsHost }), [playHost, timeHost, actionsHost])
   const search = useRef<HTMLInputElement>(null)
+  const media = useRef<HTMLVideoElement>(null)
   const serial = useRef(0)
   const currentId = useRef("")
 
@@ -58,7 +67,7 @@ export default function App() {
     const controller = new AbortController()
     readJson<{ videos: Video[] }>("/api/videos", controller.signal).then(data => {
       setVideos(data.videos); setVideoId(data.videos[0]?.video_id || "")
-      if (!data.videos.length) { setLoading(false); setError("No saved analysis found.") }
+      if (!data.videos.length) setLoading(false)
     }).catch(reason => { if (reason.name !== "AbortError") { setError(reason.message); setLoading(false) } })
     return () => controller.abort()
   }, [])
@@ -66,35 +75,71 @@ export default function App() {
   useEffect(() => {
     if (!video) return
     const controller = new AbortController()
-    setLoading(true); setError(""); setScenes([]); setSeekRequest(null); setRegistry({ characters: [] })
-    setQuery(""); setCharacter(""); setScope("all"); setMode("video"); setLoopSceneId(null)
+    setLoading(true); setLoadedProjectId(""); setError(""); setScenes([]); setSeekRequest(null); setRegistry({ characters: [] })
+    setQuery(""); setCharacters([]); setScope("all"); setMode("video"); setLoopSceneId(null); setActiveId(""); setPlaybackTime(0); setInspector(""); setView("explorer")
+    if (video.has_analysis === false) { setLoadedProjectId(video.video_id); setLoading(false); return () => controller.abort() }
     Promise.all([
       readJson<Snapshot>(mediaUrl(video.video_id, "analysis/scenes_analysis.json")!, controller.signal),
       video.has_characters ? readJson<Registry>(mediaUrl(video.video_id, "characters.json")!, controller.signal) : Promise.resolve({ characters: [] }),
     ]).then(([data, characters]) => {
       const prepared = prepareScenes(data)
-      setRegistry(characters); setScenes(prepared); setPlaybackTime(0)
+      setRegistry(characters); setScenes(prepared); setPlaybackTime(0); setLoadedProjectId(video.video_id)
       const first = prepared[0]?.source.scene_id || ""
       setActiveId(first); currentId.current = first
     }).catch(reason => { if (reason.name !== "AbortError") setError(reason.message) })
       .finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => controller.abort()
-  }, [video])
+  }, [video?.video_id, video?.has_analysis, video?.has_characters])
+
+  async function uploadVideo(file: File, onProgress: (progress: UploadProgress) => void) {
+    if (!file.size || file.size > 4 * 1024 ** 3) throw new Error("Choose a non-empty video smaller than 4 GB.")
+    const uploaded = await uploadVideoFile(file, onProgress)
+    setVideos(previous => [...previous.filter(item => item.video_id !== uploaded.video_id), uploaded]); setVideoId(uploaded.video_id)
+  }
+  async function renameProject(id: string, projectName: string) {
+    const response = await fetch(`/api/videos/${encodeURIComponent(id)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project_name: projectName }) })
+    if (!response.ok) {
+      const detail = await response.json().catch(() => null)
+      throw new Error(detail?.error || `Could not rename project (HTTP ${response.status}).`)
+    }
+    const data: { project_name: string } = await response.json()
+    setVideos(previous => previous.map(item => item.video_id === id ? { ...item, project_name: data.project_name } : item))
+  }
+  const preparePreview = useCallback((duration: number) => {
+    if (video?.has_analysis !== false || !Number.isFinite(duration) || duration <= 0) return
+    const preview: Scene = { status: "imported", source: { scene_id: "scene_0001", scene_start_time: 0, scene_end_time: duration, frame_timestamp: 0, frame_path: "", faces: [], dialogue_context: [] } }
+    setScenes([preview]); setActiveId(preview.source.scene_id); currentId.current = preview.source.scene_id
+  }, [video?.video_id, video?.has_analysis])
+  const saveAccent = useCallback(async (id: string, accent: AccentTheme, signal: AbortSignal) => {
+    const response = await fetch(`/api/videos/${encodeURIComponent(id)}`, { method: "PATCH", signal,
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ accent_theme: accent }) })
+    if (!response.ok) throw new Error("Could not save project accent")
+    const data: { accent_theme: AccentTheme } = await response.json()
+    if (!signal.aborted) setVideos(previous => previous.map(item => item.video_id === id ? { ...item, accent_theme: data.accent_theme } : item))
+  }, [])
+  useProjectAccent(video, scenes, !loading && loadedProjectId === videoId, saveAccent)
+  const updateProcessing = useCallback((id: string, processing: ProcessingStatus, incoming?: Video) => {
+    setVideos(previous => previous.map(item => item.video_id === id ? { ...item, processing,
+      has_analysis: incoming?.has_analysis ?? item.has_analysis, has_characters: incoming?.has_characters ?? item.has_characters } : item))
+  }, [])
+  useProcessingStatus(video, updateProcessing)
+  async function resumeProcessing(id: string, stage: string) {
+    const response = await fetch(`/api/videos/${encodeURIComponent(id)}/process`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ stage }) })
+    const data = await response.json().catch(() => null)
+    if (!response.ok || !data?.processing) throw new Error(data?.error || (response.status === 404
+      ? "Processing is unavailable on this server. Restart the local app to load the update." : "Could not start processing."))
+    updateProcessing(id, data.processing)
+  }
 
   const scene = scenes.find(item => item.source.scene_id === activeId) || scenes[0]
-  const characterCounts = useMemo(() => {
-    const counts = new Map<string, number>()
-    for (const item of scenes) for (const id of characterIds(item)) counts.set(id, (counts.get(id) || 0) + 1)
-    return [...counts].sort(([a], [b]) => a.localeCompare(b))
-  }, [scenes])
   const references = useMemo(() => new Map(registry.characters.map(item => [item.character_id, item.reference_path])), [registry])
   const searchable = useMemo(() => new Map(scenes.map(item => [item.source.scene_id, sceneFields(item).map(field => field.text).join(" ").toLowerCase()])), [scenes])
   const matching = useMemo(() => scenes.filter(item => (!query.trim() || searchable.get(item.source.scene_id)?.includes(query.trim().toLowerCase()))
-    && (!character || (character === "unknown" ? hasUnknown(item) : characterIds(item).includes(character)))), [scenes, query, character, searchable])
+    && (!characters.length || characters.some(id => id === "unknown" ? hasUnknown(item) : characterIds(item).includes(id)))), [scenes, query, characters, searchable])
   const inScope = (item: Scene, category: string) => category === "all" || (category === "dialogue" && item.source.dialogue_context.length > 0)
     || (category === "people" && (item.source.faces.length > 0 || Boolean(item.analysis?.characters?.length))) || (category === "unknown" && hasUnknown(item))
   const filtered = useMemo(() => matching.filter(item => inScope(item, scope)), [matching, scope])
-  const hasFilters = Boolean(query.trim() || character || scope !== "all")
+  const hasFilters = Boolean(query.trim() || characters.length || scope !== "all")
   const selectScene = useCallback((item: Scene) => {
     if (loopSceneId && loopSceneId !== item.source.scene_id) setLoopSceneId(null)
     currentId.current = item.source.scene_id; setActiveId(item.source.scene_id)
@@ -113,9 +158,10 @@ export default function App() {
     const current = sceneAtTime(scenes, time)
     if (current && current.source.scene_id !== currentId.current) { currentId.current = current.source.scene_id; setActiveId(current.source.scene_id) }
   }, [scenes])
-  const resetFilters = () => { setQuery(""); setCharacter(""); setScope("all") }
-  function filterCharacter(id: string) { setCharacter(id); setScope("all"); setView("explorer") }
+  const resetFilters = () => { setQuery(""); setCharacters([]); setScope("all") }
+  function filterCharacter(id: string) { setCharacters(id ? [id] : []); setScope("all"); setView("explorer") }
   const faceSelected = (face: Face) => filterCharacter(face.character_id || "unknown")
+  const searchContextWord = useCallback((word: string) => { setQuery(word); setView("explorer") }, [])
   function seekTo(time: number) {
     const target = sceneAtTime(scenes, time)
     if (!target) return
@@ -145,27 +191,26 @@ export default function App() {
 
   return <TooltipProvider><div className="video-studio">
     <main className="canvas-frame" aria-label="Video analysis canvas">
-      {loading ? <Skeleton className="canvas-loading" /> : video && scene ? <VideoPlayer key={videoId} video={video} scenes={scenes} timelineScenes={filtered} loopSceneId={loopSceneId} scene={scene}
+      {loading ? <Skeleton className="canvas-loading" /> : video && (scene || video.has_analysis === false) ? <VideoPlayer key={videoId} video={video} scenes={scenes} timelineScenes={filtered} loopSceneId={loopSceneId} scene={scene}
         mode={view === "explorer" ? mode : "inactive"} autoplay={preferences.autoplay} fit={false}
         seekRequest={seekRequest} onMode={setMode} onTime={updateTime} onFace={faceSelected}
-        query={query} onQuery={setQuery} searchRef={search} resultCount={filtered.length} totalCount={scenes.length} filtered={hasFilters} onReset={resetFilters} />
-        : <Empty className="canvas-empty"><EmptyHeader><EmptyMedia variant="icon"><Film /></EmptyMedia><EmptyTitle>No scenes to display</EmptyTitle><EmptyDescription>Choose a saved video from the library.</EmptyDescription></EmptyHeader></Empty>}
-      {scene && <SceneInfo scene={scene} query={query} videoId={videoId} references={references} onCharacter={filterCharacter} />}
-      <SiteHeader videos={videos} videoId={videoId} onVideo={setVideoId} />
-      <AppSidebar videoId={videoId} view={view} character={character} inspector={inspector} counts={characterCounts} references={references}
-        total={scenes.length} unknown={scenes.filter(hasUnknown).length} onView={setView} onCharacter={filterCharacter} onInspector={openInspector} />
+        onDuration={preparePreview} controlsHosts={controlsHosts} mediaRef={media} />
+        : <Empty className="canvas-empty"><EmptyHeader><EmptyMedia variant="icon"><Film /></EmptyMedia><EmptyTitle>A little context changes everything.</EmptyTitle><EmptyDescription>Add a video with the + above, or choose a project to find your next moment.</EmptyDescription></EmptyHeader></Empty>}
+      {scene && video?.has_analysis !== false && <SceneInfo key={`context-${videoId}`} scene={scene} query={query} videoId={videoId} references={references} onCharacter={filterCharacter} onSearch={searchContextWord} />}
+      <SiteHeader videos={videos} videoId={videoId} onVideo={setVideoId} onUpload={uploadVideo} onRename={renameProject} onResume={resumeProcessing} />
+      <AppSidebar videoId={videoId} references={references} view={view} characters={characters} inspector={view === "explorer" ? inspector : ""} scenes={scenes} onView={setView} onCharacter={filterCharacter} onInspector={openInspector} />
       {error && <Alert variant="destructive" className="canvas-error"><AlertCircle /><AlertTitle>Could not load analysis</AlertTitle><AlertDescription>{error}</AlertDescription></Alert>}
       <section className="canvas-inspector" style={{ top: inspectorTop }} aria-label="Scene inspector" hidden={!inspector || view !== "explorer"}>
-        <header className="inspector-navigation"><h2>Scenes<span>{filtered.length} / {scenes.length}</span></h2><Button variant="ghost" size="icon-sm" aria-label="Close inspector" onClick={() => setInspector("")}><X /></Button></header>
         <SceneBrowser scenes={filtered} total={scenes.length} videoId={videoId} activeId={scene?.source.scene_id || ""} loading={loading}
-          query={query} character={character} scope={scope} counts={[["all", "All", matching.length], ["dialogue", "Dialogue", matching.filter(item => inScope(item, "dialogue")).length], ["people", "People", matching.filter(item => inScope(item, "people")).length], ["unknown", "Unidentified", matching.filter(hasUnknown).length]]}
-          onScope={setScope} onCharacter={setCharacter} onSelect={selectScene} onReset={resetFilters} />
+          query={query} characters={characters} scope={scope} counts={[["all", "All", matching.length], ["dialogue", "Dialogue", matching.filter(item => inScope(item, "dialogue")).length], ["people", "People", matching.filter(item => inScope(item, "people")).length], ["unknown", "Unidentified", matching.filter(hasUnknown).length]]}
+          onScope={setScope} onCharacter={filterCharacter} onSelect={selectScene} onReset={resetFilters} />
       </section>
       {view === "overview" && <section className="analysis-overlay @container/main" aria-label="Video analysis overview">
-        <div className="analysis-heading"><h1>Analysis overview</h1><Button variant="ghost" size="icon" aria-label="Close analysis overview" onClick={() => setView("explorer")}><X /></Button></div>
+        <div className="analysis-heading"><h1>Analysis overview</h1></div>
         <div className="overview-content"><Suspense fallback={<Skeleton className="h-80" />}><AnalysisOverview scenes={scenes} videoId={videoId} references={references} onCharacter={filterCharacter} /></Suspense></div>
       </section>}
+      {!loading && scenes.length > 0 && <SceneTimeline key={`timeline-${videoId}`} scenes={filtered} total={scenes.length} query={query} scene={scene} time={playbackTime} videoId={videoId} loopSceneId={loopSceneId} onSelect={selectScene} onLoop={loopScene} onSeek={seekTo} onReset={resetFilters} player={media} />}
     </main>
-    {!loading && scenes.length > 0 && <SceneTimeline scenes={filtered} total={scenes.length} query={query} scene={scene} time={playbackTime} videoId={videoId} loopSceneId={loopSceneId} onSelect={selectScene} onLoop={loopScene} onSeek={seekTo} onReset={resetFilters} />}
+    <WorkspaceSearch query={query} onQuery={setQuery} searchRef={search} resultCount={filtered.length} totalCount={scenes.length} filtered={hasFilters} onReset={resetFilters} disabled={loading || !scene || video?.has_analysis === false} onPlayHost={setPlayHost} onTimeHost={setTimeHost} onActionsHost={setActionsHost} characterCount={characters.length} />
   </div></TooltipProvider>
 }

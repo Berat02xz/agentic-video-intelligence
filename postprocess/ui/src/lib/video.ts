@@ -78,7 +78,37 @@ export interface Video {
   title: string
   source_path: string | null
   has_characters: boolean
+  has_analysis?: boolean
+  project_name?: string | null
+  accent_theme?: AccentTheme | null
+  processing?: ProcessingStatus | null
 }
+
+export interface ProcessingStatus {
+  status: "not_started" | "waiting" | "queued" | "running" | "completed" | "partial" | "failed" | "interrupted"
+  phase: string; label: string; message?: string; progress: number | null
+  done?: number | null; total?: number | null; completed_phases?: string[]; updated_at?: string
+  connection_lost?: boolean
+  stage?: string | null; next_stage?: string | null; action_label?: string | null
+}
+
+/** Older servers can save an upload without ever creating a processing job. */
+export function projectProcessing(video?: Video): ProcessingStatus | undefined {
+  return video?.processing ?? (video?.has_analysis === false ? {
+    status: "not_started", phase: "queued", label: "Ready to process", progress: null,
+    next_stage: "scenes", action_label: "Detect scenes",
+    message: "This video is saved. Start processing to prepare scenes, characters, voice, and context.",
+  } : undefined)
+}
+
+export function processingAction(status?: ProcessingStatus): { stage: string; label: string } | null {
+  if (!status || !["not_started", "waiting", "failed", "interrupted", "partial"].includes(status.status)) return null
+  const labels: Record<string, string> = { scenes: "Detect scenes", transcription: "Transcribe audio", faces: "Build face bank", analysis: "Send to API" }
+  const stage = status.next_stage ?? (status.status === "not_started" ? "scenes" : status.stage || (status.phase === "audio" ? "transcription" : status.phase === "frames" || status.phase === "inspection" ? "scenes" : status.phase === "ready" ? "analysis" : status.phase))
+  return labels[stage] ? { stage, label: status.action_label || labels[stage] } : null
+}
+
+export interface AccentTheme { color: string; sample_count: number; source_key: string }
 
 export interface Snapshot {
   frames: Scene[]

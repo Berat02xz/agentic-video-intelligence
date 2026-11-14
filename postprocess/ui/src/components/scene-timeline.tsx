@@ -1,16 +1,21 @@
-import { useEffect, useRef, useState, type PointerEvent } from "react"
+import { useEffect, useRef, useState, type PointerEvent, type RefObject } from "react"
 import { Repeat2 } from "lucide-react"
-import { Highlight } from "@/components/highlight"
 import { Button } from "@/components/ui/button"
-import { formatTime, mediaUrl, sceneMatch, sceneName, type Scene } from "@/lib/video"
+import { TimelinePlayhead } from "@/components/timeline-playhead"
+import { SceneThumbnail } from "@/components/scene-thumbnail"
+import { formatTime, sceneName, type Scene } from "@/lib/video"
 
 type Entry = { scene: Scene; exiting: boolean }
-interface Props { scenes: Scene[]; loopSceneId?: string | null; onLoop: (scene: Scene) => void; total: number; query: string; scene?: Scene; time: number; videoId: string; onSelect: (scene: Scene) => void; onSeek: (time: number) => void; onReset: () => void }
+interface Props {
+  scenes: Scene[]; loopSceneId?: string | null; onLoop: (scene: Scene) => void; total: number; query: string
+  scene?: Scene; time: number; videoId: string; onSelect: (scene: Scene) => void; onSeek: (time: number) => void; onReset: () => void
+  player: RefObject<HTMLVideoElement | null>
+}
 
 /** Stable scene keys animate filtering without rebuilding the video player. */
-export function SceneTimeline({ scenes, total, query, scene, time, videoId, loopSceneId, onLoop, onSelect, onSeek, onReset }: Props) {
+export function SceneTimeline({ scenes, total, query, scene, time, videoId, loopSceneId, onLoop, onSelect, onSeek, onReset, player }: Props) {
   const track = useRef<HTMLDivElement>(null)
-  const drag = useRef({ startX: 0, moved: false })
+  const drag = useRef({ startX: 0, moved: false, scrubbing: false })
   const [entries, setEntries] = useState<Entry[]>(() => scenes.map(scene => ({ scene, exiting: false })))
   useEffect(() => {
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -28,14 +33,15 @@ export function SceneTimeline({ scenes, total, query, scene, time, videoId, loop
   }, [scenes])
   useEffect(() => {
     const node = track.current
-    const active = node?.querySelector<HTMLElement>('[aria-pressed="true"]:not([data-exiting="true"])')
+    const active = node?.querySelector<HTMLElement>('[data-timeline-scene][aria-pressed="true"]:not([data-exiting="true"])')
     if (!node || !active) return
-    if (active.offsetLeft < node.scrollLeft || active.offsetLeft + active.offsetWidth > node.scrollLeft + node.clientWidth) {
-      node.scrollTo?.({ left: Math.max(0, active.offsetLeft - node.clientWidth / 2 + active.offsetWidth / 2), behavior: "instant" })
+    const left = active.getBoundingClientRect().left - node.getBoundingClientRect().left + node.scrollLeft
+    if (left < node.scrollLeft || left + active.offsetWidth > node.scrollLeft + node.clientWidth) {
+      node.scrollTo?.({ left: Math.max(0, left - node.clientWidth / 2 + active.offsetWidth / 2), behavior: "instant" })
     }
   }, [scene?.source.scene_id, entries])
   function scrub(event: PointerEvent<HTMLDivElement>) {
-    if (!event.buttons || Math.abs(event.clientX - drag.current.startX) < 4) return
+    if (!drag.current.scrubbing || !event.buttons || Math.abs(event.clientX - drag.current.startX) < 4) return
     drag.current.moved = true
     const button = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>('[data-timeline-scene]')
     if (!button || button.dataset.exiting === "true") return
@@ -47,18 +53,17 @@ export function SceneTimeline({ scenes, total, query, scene, time, videoId, loop
   }
   return <section className="timeline-composition" aria-label="Scene timeline">
     <div className="timeline-track"><div className="filmstrip" ref={track} aria-label="Scene thumbnails" onWheel={event => { if (!event.ctrlKey && Math.abs(event.deltaY) > Math.abs(event.deltaX)) event.currentTarget.scrollLeft += event.deltaY }}
-      onPointerDown={event => { drag.current = { startX: event.clientX, moved: false } }} onPointerMove={scrub}>
+      onPointerDown={event => { drag.current = { startX: event.clientX, moved: false, scrubbing: event.target instanceof Element && Boolean(event.target.closest("[data-timeline-scene]")) } }} onPointerMove={scrub}>
       {entries.map(({ scene: item, exiting }) => {
-        const match = sceneMatch(item, query)
-        return <Button key={item.source.scene_id} variant="ghost" className="filmstrip-scene" data-timeline-scene={item.source.scene_id} data-exiting={exiting} data-looped={item.source.scene_id === loopSceneId}
-          aria-hidden={exiting || undefined} disabled={exiting} aria-label={`Jump to ${sceneName(item)}`} title={`${sceneName(item)} / ${formatTime(item.source.scene_start_time)}${match ? ` / ${match.label}: ${match.text}` : ""} / Double-click to loop`}
+        return <div key={item.source.scene_id} className="filmstrip-entry" data-exiting={exiting} aria-hidden={exiting || undefined}>
+          <Button variant="ghost" className="filmstrip-scene" data-timeline-scene={item.source.scene_id} data-exiting={exiting} data-looped={item.source.scene_id === loopSceneId}
+          aria-hidden={exiting || undefined} disabled={exiting} aria-label={`Jump to ${sceneName(item)}`} title={`${sceneName(item)} / ${formatTime(item.source.scene_start_time)} / Double-click to loop`}
           onDoubleClick={() => { if (!drag.current.moved && !exiting) onLoop(item) }} aria-pressed={item === scene} onClick={event => { if (!drag.current.moved || event.detail === 0) onSelect(item) }}>
-          <img src={mediaUrl(videoId, item.source.frame_path)} alt="" loading="lazy" draggable={false} />
+          <SceneThumbnail scene={item} videoId={videoId} eager={Boolean(query.trim())} />
           {item.source.scene_id === loopSceneId && <span className="timeline-loop-label"><Repeat2 />Loop</span>}
-          {!match && <span className="filmstrip-number">{sceneName(item)}</span>}
-          {match ? <span className="timeline-match"><span>{match.label}</span><span><Highlight text={match.text} query={query} /></span></span> : <span className="filmstrip-time">{formatTime(item.source.scene_start_time)}</span>}
-          {item === scene && <span className="strip-playhead" style={{ left: `${Math.max(0, Math.min(100, (time - item.source.scene_start_time) / (item.source.scene_end_time - item.source.scene_start_time) * 100))}%` }} />}
-        </Button>
+          {item === scene && <TimelinePlayhead player={player} scene={item} time={time} />}
+          </Button>
+        </div>
       })}
       {!scenes.length && <div className="timeline-empty" role="status"><span>No matching scenes</span><Button size="xs" variant="ghost" onClick={onReset}>Clear filters</Button></div>}
     </div>

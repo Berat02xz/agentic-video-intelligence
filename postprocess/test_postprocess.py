@@ -39,10 +39,10 @@ class ViewerTests(unittest.TestCase):
         cls.thread.join()
         cls.temporary.cleanup()
 
-    def request(self, path="/data/example/source.mp4", *, method="GET", headers=None):
+    def request(self, path="/data/example/source.mp4", *, method="GET", headers=None, body=None):
         connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
         try:
-            connection.request(method, path, headers=headers or {})
+            connection.request(method, path, headers=headers or {}, body=body)
             response = connection.getresponse()
             return response.status, dict(response.getheaders()), response.read()
         finally:
@@ -59,6 +59,143 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual(body, self.video)
         self.assertEqual(headers["Content-Type"], "video/mp4")
         self.assertEqual(headers["Accept-Ranges"], "bytes")
+
+    def test_upload_persists_a_playable_project_without_fabricating_analysis(self):
+        status, _, body = self.request("/api/videos", method="POST", body=self.video,
+                                       headers={"X-Filename": "My%20film.mp4", "Content-Type": "application/octet-stream"})
+        self.assertEqual(status, 201)
+        video = json.loads(body)["video"]
+        self.assertEqual(video["title"], "My film.mp4")
+        self.assertFalse(video["has_analysis"])
+        self.assertFalse(video["has_characters"])
+        status, _, source = self.request(f"/data/{video['video_id']}/source.mp4")
+        self.assertEqual(status, 200)
+        self.assertEqual(source, self.video)
+        _, _, library = self.request("/api/videos")
+        self.assertIn(video, json.loads(library)["videos"])
+
+    def test_rename_survives_reload_and_preserves_pipeline_manifest(self):
+        manifest = (self.root / "example" / "manifest.json").read_bytes()
+        status, _, body = self.request("/api/videos/example", method="PATCH",
+                                       body=json.dumps({"project_name": "  Desert study  "}))
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["project_name"], "Desert study")
+        _, _, library = self.request("/api/videos")
+        video = next(item for item in json.loads(library)["videos"] if item["video_id"] == "example")
+        self.assertEqual(video["project_name"], "Desert study")
+        self.assertEqual((self.root / "example" / "manifest.json").read_bytes(), manifest)
+
+    def test_invalid_project_writes_are_rejected(self):
+        for name in ["", "   ", "a" * 101, None, 42]:
+            status, _, _ = self.request("/api/videos/example", method="PATCH", body=json.dumps({"project_name": name}))
+            self.assertEqual(status, 400)
+        self.assertEqual(self.request("/api/videos/%2e%2e", method="PATCH", body="{}")[0], 404)
+        self.assertEqual(self.request("/api/videos/missing", method="PATCH", body="{}")[0], 404)
+        self.assertEqual(self.request("/api/videos/example", method="PATCH", body="not-json")[0], 400)
+        self.assertEqual(self.request("/api/videos", method="POST", body=b"abc", headers={"X-Filename": "script.py"})[0], 400)
+        self.assertEqual(self.request("/api/videos", method="POST", body=b"", headers={"X-Filename": "empty.mp4"})[0], 413)
+        self.assertEqual(self.request("/api/videos/example", method="PATCH", body="{}", headers={"Origin": "https://other-site.test"})[0], 403)
+
+    def test_extracted_accent_and_rename_preserve_each_other(self):
+        theme = {"color": "#80D897", "sample_count": 20, "source_key": "ct20-v1:frames:abc123"}
+        manifest = (self.root / "example" / "manifest.json").read_bytes()
+        status, _, body = self.request("/api/videos/example", method="PATCH", body=json.dumps({"accent_theme": theme}))
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["accent_theme"]["color"], "#80d897")
+        self.assertEqual(self.request("/api/videos/example", method="PATCH", body='{"project_name":"Accent project"}')[0], 200)
+        _, _, library = self.request("/api/videos")
+        saved = next(item for item in json.loads(library)["videos"] if item["video_id"] == "example")
+        self.assertEqual(saved["accent_theme"]["sample_count"], 20)
+        self.assertEqual(saved["accent_theme"]["source_key"], theme["source_key"])
+        self.assertEqual(saved["project_name"], "Accent project")
+        self.assertEqual((self.root / "example" / "manifest.json").read_bytes(), manifest)
+
+    def test_accent_rejects_invalid_colors_counts_and_cache_keys(self):
+        theme = {"color": "#80d897", "sample_count": 20, "source_key": "ct20-v1:frames:abc"}
+        for field, invalid in [("color", "red; background:url(x)"), ("color", None), ("sample_count", True),
+                               ("sample_count", 21), ("sample_count", 0), ("source_key", "../private"),
+                               ("source_key", "a" * 200)]:
+            with self.subTest(field=field, invalid=invalid):
+                status, _, _ = self.request("/api/videos/example", method="PATCH", body=json.dumps({"accent_theme": {**theme, field: invalid}}))
+                self.assertEqual(status, 400)
+
+    def test_concurrent_accent_and_rename_do_not_lose_metadata(self):
+        from concurrent.futures import ThreadPoolExecutor
+        theme = {"color": "#dab175", "sample_count": 20, "source_key": "ct20-v1:video:123"}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            requests = [pool.submit(self.request, "/api/videos/example", method="PATCH", body=json.dumps(payload))
+                        for payload in [{"project_name": "Concurrent project"}, {"accent_theme": theme}]]
+            for result in requests:
+                self.assertEqual(result.result()[0], 200)
+        saved = json.loads((self.root / "example" / "project.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["project_name"], "Concurrent project")
+        self.assertEqual(saved["accent_theme"], theme)
+
+    def test_upload_waits_for_explicit_stage_and_status_publishes_progress(self):
+        from .ingestion import ProcessingJobs
+        from .test_ingestion import complete_stage
+        finished = threading.Event()
+        calls = []
+        def runner(command, folder, progress):
+            calls.append(command)
+            complete_stage(folder, command[-1])
+            finished.set()
+            return 0
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manager = ProcessingJobs(root, runner)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), partial(ViewerHandler, data_dir=root, processing=manager))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            def request(path, method="GET", body=None, headers=None):
+                connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                try:
+                    connection.request(method, path, body=body, headers=headers or {})
+                    response = connection.getresponse()
+                    return response.status, json.loads(response.read())
+                finally:
+                    connection.close()
+            try:
+                code, uploaded = request("/api/videos", "POST", b"pipeline fixture", {"X-Filename": "Fresh.mp4"})
+                self.assertEqual(code, 201)
+                self.assertEqual(uploaded["video"]["processing"]["status"], "not_started")
+                self.assertEqual(calls, [])
+                endpoint = f"/api/videos/{uploaded['video']['video_id']}/process"
+                code, _ = request(endpoint, "POST", json.dumps({"stage":"analysis"}), {"Content-Type":"application/json"})
+                self.assertEqual(code, 409)
+                self.assertEqual(calls, [])
+                code, _ = request(endpoint, "POST", json.dumps({"stage":"scenes"}), {"Content-Type":"application/json"})
+                self.assertEqual(code, 202)
+                self.assertTrue(finished.wait(3))
+                manager.close()
+                code, data = request(f"/api/videos/{uploaded['video']['video_id']}/status")
+                self.assertEqual(code, 200)
+                self.assertEqual(data["processing"]["status"], "waiting")
+                self.assertEqual(data["processing"]["next_stage"], "transcription")
+                self.assertFalse(data["video"]["has_analysis"])
+                self.assertEqual(len(calls), 1)
+                self.assertNotIn("manifest", data)
+            finally:
+                manager.close(); server.shutdown(); server.server_close(); thread.join()
+
+    def test_reupload_reuses_content_id_and_preserves_saved_analysis_and_name(self):
+        import hashlib
+        content = b"unique reupload fixture"
+        video_id = hashlib.sha256(content).hexdigest()
+        folder = self.root / video_id
+        (folder / "analysis").mkdir(parents=True)
+        snapshot = '{"frames": []}'
+        (folder / "analysis" / "scenes_analysis.json").write_text(snapshot, encoding="utf-8")
+        (folder / "source.mp4").write_bytes(content)
+        (folder / "manifest.json").write_text(json.dumps({"source_path": "source.mp4", "original_filename": "Original.mp4"}), encoding="utf-8")
+        (folder / "project.json").write_text('{"project_name": "My saved project"}', encoding="utf-8")
+        status, _, body = self.request("/api/videos", method="POST", body=content, headers={"X-Filename": "Renamed.mp4"})
+        video = json.loads(body)["video"]
+        self.assertEqual(status, 201)
+        self.assertEqual(video["video_id"], video_id)
+        self.assertTrue(video["has_analysis"])
+        self.assertEqual(video["project_name"], "My saved project")
+        self.assertEqual((folder / "analysis" / "scenes_analysis.json").read_text(encoding="utf-8"), snapshot)
 
     def test_diagnostics_report_saved_measurements_without_exposing_records(self):
         with TemporaryDirectory(dir=self.root) as temporary:

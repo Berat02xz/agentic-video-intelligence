@@ -6,7 +6,7 @@ This research project is being developed as a diploma thesis. Users will be able
 
 ## Project status
 
-The local preprocessing pipeline, structured frame analysis, and React dashboard are implemented. Preprocessing registers videos, detects cuts, extracts frames/audio, matches anonymous characters locally, and transcribes speech. The `process/` stage analyzes labeled, optimized frames with GPT-6 Luna through immediate requests or the Batch API. Character descriptions include appearance, visible actions, expressions, and cautious emotion interpretations. The `postprocess/` dashboard browses saved videos, scenes, transcripts, character evidence, and analysis statistics. Web uploads, database storage, embeddings, retrieval, and MCP integration remain planned; the architecture and roadmap below describe that broader target.
+The local preprocessing pipeline, structured frame analysis, and React dashboard are implemented. Preprocessing registers videos, detects cuts, extracts frames/audio, matches anonymous characters locally, and transcribes speech. The `process/` stage analyzes labeled, optimized frames with GPT-6 Luna through immediate requests or the Batch API. Character descriptions include appearance, visible actions, expressions, and cautious emotion interpretations. The `postprocess/` dashboard uploads videos, runs the existing pipeline with live progress, and browses saved scenes, transcripts, character evidence, and analysis statistics. Database storage, embeddings, retrieval, and MCP integration remain planned; the architecture and roadmap below describe that broader target.
 
 ## Quick start: open the website
 
@@ -26,7 +26,7 @@ npm --prefix postprocess/ui run build
 
 Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Stop the server with `Ctrl+C`. On later runs, only the last command is needed unless you changed the frontend; rebuild it after changes. If port 8000 is occupied, add `--port 8001` and open port 8001 instead.
 
-The viewer uses Python's standard library, so it does not require the processing dependencies, an API key, or a database. It reads existing results from `data/`; with no saved videos, the dashboard shows an empty library. To create results, follow [preprocessing setup](#preprocessing-setup) below. To inspect another output folder, start the server with `--data-dir "D:\path\to\data"`.
+Browsing existing results uses Python's standard library and requires no API key or database. The + upload action starts preprocessing and immediate visual analysis, so it requires the [processing dependencies](#preprocessing-setup) and a server-side API key. The project pill shows upload and processing progress and offers Resume processing if work stops. The viewer reads existing results from `data/`; with no saved videos, the dashboard shows an empty library. To inspect another output folder, start the server with `--data-dir "D:\path\to\data"`.
 
 For live frontend development, keep the Python server on port 8000 and run this in a second terminal:
 
@@ -482,7 +482,7 @@ All preprocessing tests live in one file. They cover JSON persistence, source re
 - One representative frame can miss short actions within a scene.
 - Frame-based timestamps assume constant frame rate. Variable-frame-rate footage can drift relative to audio; convert it to constant frame rate before using this baseline for precise timestamp evaluation.
 - Speech recognition quality depends on language, audio quality, and model size. Check representative transcripts manually for the thesis evaluation.
-- The output is local files and JSON. Database ingestion, browser uploads, and retrieval will be added in later phases.
+- The output is local files and JSON. Browser uploads run the local pipeline; database ingestion and retrieval remain later phases.
 
 ## Structured frame analysis
 
@@ -658,9 +658,9 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Stop with `Ctrl+C`. Rebuild
 - **Characters:** avatars use saved references, or actual frame crops for unidentified detections. Clicking a face or character filters appearances. Boxes describe saved frames, not live tracking; sampled scene evidence cannot identify a visible speaker from dialogue alone.
 - **Analytics:** compact snapshot statistics and character coverage sit beside processing diagnostics: saved per-stage durations, input/output tokens, recorded attempts, estimated API cost, and the span between first and last API result records. The face chart has been removed. Missing measurements display as unrecorded. The recording span is not per-request latency or queue wait; these were not saved.
 
-The project pill selects a registered local video without shifting the canvas. Refresh the page to load updated analysis. Theme tokens, radii, layout, highlights, and animations live in `postprocess/ui/src/index.css`. Desktop browser checks cover 1280x720, 1440x900, and 1920x1080, plus a 700-scene search/scrolling scenario.
+The project pill selects and renames a registered local video without shifting the canvas. Adding a video with + turns the pill into a live upload/processing bar for scene, character, voice, and context work. The dropdown stays a compact list, with Start processing or Resume processing beside eligible project titles. Completed analysis loads automatically, and interrupted jobs can resume from saved work. Theme tokens, radii, layout, highlights, and animations live in `postprocess/ui/src/index.css`. Desktop browser checks cover 1280x720, 1440x900, and 1920x1080, plus a 700-scene search/scrolling scenario.
 
-Playback reads the registered source in `data/<video_id>/` with byte-range seeking. Browser codec support applies. The viewer does not modify videos, transcripts, detections, or analysis. Web uploads, chatbot retrieval, and MCP integration remain later work.
+Playback reads the registered source in `data/<video_id>/` with byte-range seeking. Browser codec support applies. Uploads save the source and launch the existing ingestion CLIs; ordinary browsing makes no provider requests. Chatbot retrieval and MCP integration remain later work.
 
 See [the viewer documentation](postprocess/README.md) for source structure and validation.
 
