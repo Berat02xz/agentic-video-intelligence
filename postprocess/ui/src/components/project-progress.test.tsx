@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { SiteHeader } from "./site-header"
 import type { ProcessingStatus, Video } from "@/lib/video"
+import { DEFAULT_DEBUG, previewProcessing } from "./workspace-settings"
 
 vi.mock("thinking-orbs", () => ({ ThinkingOrb: () => <canvas aria-hidden="true" /> }))
 beforeEach(() => vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: false, addEventListener() {}, removeEventListener() {} }))))
@@ -10,9 +11,38 @@ const status: ProcessingStatus = { status: "running", phase: "transcription", la
 const video: Video = { video_id: "test", title: "Film.mp4", has_characters: false, source_path: "source.mp4", processing: status }
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals() })
 function props() { return { videos: [video], videoId: "test", onVideo: vi.fn(), onUpload: vi.fn(), onRename: vi.fn(), onResume: vi.fn().mockResolvedValue(undefined),
-  search: { query: "", onQuery: vi.fn(), searchRef: { current: null }, resultCount: 3, totalCount: 3, filtered: false, onReset: vi.fn(), onPlayHost: vi.fn(), onTimeHost: vi.fn(), onActionsHost: vi.fn() } } }
+  search: { query: "", onQuery: vi.fn(), searchRef: { current: null }, resultCount: 3, totalCount: 3, filtered: false, onReset: vi.fn(), onPlayHost: vi.fn(), onActionsHost: vi.fn() } } }
 
 describe("live project bar", () => {
+  it("renders a paused admin preview without stale progress, a running orb, or live face content", () => {
+    render(<SiteHeader {...props()} preview={previewProcessing({ ...DEFAULT_DEBUG, status: "failed" })} />)
+    const statusBar = screen.getByRole("group", { name: "Project processing status" })
+    expect(within(statusBar).getByText("Processing paused")).toBeTruthy()
+    expect(within(statusBar).getByText("Processing stopped. Resume from the project picker.")).toBeTruthy()
+    expect(statusBar.querySelector("canvas, .project-progress-count, .project-progress-quantity")).toBeNull()
+    expect(screen.queryByRole("progressbar")).toBeNull()
+    expect(statusBar.getAttribute("aria-busy")).toBe("false")
+    expect(document.querySelector(".search-beam")?.hasAttribute("data-active")).toBe(false)
+  })
+  it("shows real face-bank arrivals and pauses their presentation without stopping processing", () => {
+    vi.useFakeTimers()
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} })
+    const initial = props()
+    const faces = [1, 2].map(index => ({ character_id: `character_00${index}`, reference_path: `faces/character_00${index}.jpg` }))
+    const view = render(<SiteHeader {...initial} videos={[{ ...video, processing: { ...status, phase: "faces", label: "Matching characters", character_count: 2, face_previews: faces } }]} />)
+    expect(screen.getByText("2 characters")).toBeTruthy()
+    act(() => { vi.advanceTimersByTime(0) })
+    expect(screen.getByAltText("Character 001").getAttribute("src")).toBe("/data/test/faces/.preview/v1/avatar-112/character_001.jpg")
+    fireEvent.click(screen.getByRole("button", { name: "Pause live face updates" }))
+    act(() => { vi.advanceTimersByTime(2000) })
+    expect(screen.queryByAltText("Character 002")).toBeNull()
+    expect(initial.onResume).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole("button", { name: "Resume live face updates" }))
+    act(() => { vi.advanceTimersByTime(380) })
+    expect(screen.getByAltText("Character 002")).toBeTruthy()
+    view.rerender(<SiteHeader {...initial} videos={[{ ...video, processing: { ...status, phase: "analysis" } }]} />)
+    expect(screen.queryByRole("list", { name: "Live face bank, newest first" })).toBeNull()
+  })
   it("keeps adding a project inside the disclosure, including an empty workspace", () => {
     render(<SiteHeader {...props()} videos={[]} videoId="" />)
     expect(screen.queryByRole("button", { name: "Upload video" })).toBeNull()
@@ -51,9 +81,19 @@ describe("live project bar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Select project" }))
     expect(screen.queryByText("Voice")).toBeNull()
     expect(screen.getByRole("button", { name: "Open Film" })).toBeTruthy()
-    view.rerender(<SiteHeader {...initial} videos={[{ ...video, processing: { ...status, phase: "analysis", label: "Analyzing scenes", done: 9, total: 20, progress: .45 } }]} />)
-    expect(screen.getByText("9 / 20")).toBeTruthy()
+    view.rerender(<SiteHeader {...initial} videos={[{ ...video, processing: { ...status, phase: "analysis", label: "Analyzing scenes", done: 9, total: 20, progress: .45, requests_sent: 10, responses_received: 9, estimated_cost_usd: .0123 } }]} />)
+    const kpis = screen.getByRole("group", { name: "API request statistics" })
+    expect(within(kpis).getByLabelText("10 requests sent")).toBeTruthy()
+    expect(within(kpis).getByLabelText("9 responses received")).toBeTruthy()
+    expect(within(kpis).getByText("$0.0123")).toBeTruthy()
+    expect(screen.queryByText("9 / 20")).toBeNull()
     expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("45")
+    view.rerender(<SiteHeader {...initial} videos={[{ ...video, processing: { ...status, phase: "analysis", requests_sent: 11, responses_received: 10, estimated_cost_usd: null } }]} />)
+    expect(within(kpis).getByLabelText("11 requests sent")).toBeTruthy()
+    expect(within(kpis).getByLabelText("Estimated cost unavailable").textContent).toBe("$—")
+    view.rerender(<SiteHeader {...initial} videos={[{ ...video, processing: { ...status, phase: "analysis" } }]} />)
+    expect(within(kpis).getByLabelText("Sent requests unavailable").textContent).toBe("—")
+    expect(within(kpis).getByLabelText("Received responses unavailable").textContent).toBe("—")
     view.rerender(<SiteHeader {...initial} videos={[{ ...video, processing: { ...status, status: "completed", phase: "ready", label: "Ready", progress: 1 } }]} />)
     expect(screen.queryByText("Ready")).toBeNull()
     expect(screen.getByRole("searchbox", { name: "Search video" })).toBeTruthy()
@@ -70,6 +110,14 @@ describe("live project bar", () => {
     expect(screen.getByRole("button", { name: "Transcribe audio" }).getAttribute("title")).toBe("Speech recognition could not finish.")
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Transcribe audio" })))
     expect(initial.onResume).toHaveBeenCalledWith("test", "transcription")
+  })
+  it("shows the actual expired-key error and stops the running beam and progress indicator", () => {
+    const message = "The OpenAI API key has expired. Update the project .env file, then retry."
+    render(<SiteHeader {...props()} videos={[{ ...video, processing: { ...status, status: "failed", phase: "analysis", error_code: "api_key_expired", message } }]} />)
+    expect(screen.getByText("API key expired")).toBeTruthy()
+    expect(screen.getByText(message)).toBeTruthy()
+    expect(screen.queryByRole("progressbar")).toBeNull()
+    expect(document.querySelector(".search-beam")?.hasAttribute("data-active")).toBe(false)
   })
   it("places Start processing beside the project title and replaces the title with progress only after starting", async () => {
     const initial = props()

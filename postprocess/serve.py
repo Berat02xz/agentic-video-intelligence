@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from .diagnostics import project_diagnostics
 from .ingestion import ProcessingJobs, public_status, read_record
+from .previews import ensure_preview
 
 LOGGER = logging.getLogger(__name__)
 VIEWER_DIR = Path(__file__).resolve().parent
@@ -352,6 +353,12 @@ class ViewerHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         content_type = VIDEO_TYPES[target.suffix] if allowed_video else "application/json" if allowed_json else "image/jpeg"
+        if allowed_image and "/.preview/" in relative:
+            try:
+                target = ensure_preview(folder, relative)
+            except (ValueError, FileNotFoundError):
+                self.send_error(404, "Preview source unavailable")
+                return
         self.send_file(target, content_type, ranges=allowed_video)
 
     def send_file(self, path: Path, content_type: str, *, ranges: bool = False):
@@ -359,7 +366,17 @@ class ViewerHandler(BaseHTTPRequestHandler):
             self.send_error(404, "Saved file not found")
             return
         with path.open("rb") as stream:
-            size = os.fstat(stream.fileno()).st_size
+            stat = os.fstat(stream.fileno())
+            size = stat.st_size
+            image = content_type.startswith("image/")
+            etag = f'"{stat.st_mtime_ns:x}-{size:x}"'
+            cache_control = "private, max-age=3600" if ranges or image else "public, max-age=31536000, immutable" if path.parent.name == "assets" else "no-cache" if content_type == "text/html" else "no-store"
+            if image and self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", cache_control)
+                self.end_headers()
+                return
             start, end = 0, size - 1
             requested_range = self.headers.get("Range") if ranges and self.command == "GET" else None
             if requested_range:
@@ -375,7 +392,9 @@ class ViewerHandler(BaseHTTPRequestHandler):
             textual = content_type.startswith("text/") or content_type == "application/json"
             self.send_header("Content-Type", content_type + ("; charset=utf-8" if textual else ""))
             self.send_header("Content-Length", str(end - start + 1))
-            self.send_header("Cache-Control", "private, max-age=3600" if ranges else "no-store")
+            self.send_header("Cache-Control", cache_control)
+            if image:
+                self.send_header("ETag", etag)
             self.send_header("X-Content-Type-Options", "nosniff")
             if ranges:
                 self.send_header("Accept-Ranges", "bytes")

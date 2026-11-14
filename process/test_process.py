@@ -22,7 +22,7 @@ from pydantic import ValidationError
 from preprocessing.storage import file_hash, load_json, save_json
 
 from .analyze_frames import (
-    analyze_frames, prepare_requests, publish_results, read_result, result_path, save_result,
+    analyze_frames, prepare_requests, publish_results, read_result, result_path, run_immediate, save_result,
 )
 from .openai_client import (
     Settings, api_error, create_client, estimate_cost, interpret_response,
@@ -359,6 +359,23 @@ class ProcessTests(unittest.TestCase):
         saved = load_json(self.folder / "analysis" / "scenes_analysis.json")
         self.assertIn("We must leave now.", saved["frames"][1]["retrieval_text"])
         self.assertTrue((self.folder / "analysis" / "analysis.log").is_file())
+
+    def test_live_api_metrics_distinguish_sends_replies_and_network_failures(self):
+        items = self.items()
+        client = fake_client()
+        client.responses.create.side_effect = [APIConnectionError(request=MagicMock()),
+            MagicMock(model_dump=MagicMock(return_value=response("resp_live", dialogue="Leave.")))]
+        with self.assertLogs("process.analyze_frames", level="INFO") as logs:
+            run_immediate(client, items, self.folder, self.settings)
+        metrics = [json.loads(line.split("API_METRICS ", 1)[1]) for line in logs.output if "API_METRICS " in line]
+        self.assertEqual([(value["requests_sent"], value["responses_received"]) for value in metrics],
+                         [(0, 0), (1, 0), (1, 0), (2, 0), (2, 1)])
+        self.assertGreater(metrics[-1]["estimated_cost_usd"], 0)
+        client.responses.create.side_effect = APIStatusError("SECRET", response=MagicMock(status_code=401, headers={}), body={})
+        with self.assertLogs("process.analyze_frames", level="INFO") as logs, self.assertRaisesRegex(RuntimeError, "HTTP 401"):
+            run_immediate(client, items[:1], self.folder, self.settings)
+        last = [json.loads(line.split("API_METRICS ", 1)[1]) for line in logs.output if "API_METRICS " in line][-1]
+        self.assertEqual(last, {"requests_sent": 1, "responses_received": 1, "estimated_cost_usd": 0.0})
 
     def test_transient_failure_preserves_success_and_only_retries_failed_frame(self):
         client = fake_client()

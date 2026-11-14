@@ -1,15 +1,17 @@
 import { useEffect, useState } from "react"
-import { CircleDollarSign, Clock3, Cpu, Workflow } from "lucide-react"
+import { CHART_COLORS, DonutChart } from "@/components/analysis-visuals"
 import { readJson } from "@/lib/video"
 
 interface Diagnostics {
-  local_processing_seconds: number | null; analysis_recording_span_seconds: number | null
   estimated_cost_usd: number | null; unpriced_attempts: number | null
-  input_tokens: number | null; output_tokens: number | null; attempts: number; model: string | null; modes: string[]
   stages: { id: string; label: string; status: string; duration_seconds: number | null }[]
 }
-const duration = (value: number | null | undefined) => value == null ? "Not recorded" : value < 60 ? `${value.toFixed(1)}s` : `${Math.floor(value / 60)}m ${(value % 60).toFixed(0)}s`
-const tokens = (value: number | null | undefined) => value == null ? "Not recorded" : value.toLocaleString()
+function duration(value: number) {
+  const rounded = Math.round(value)
+  if (rounded >= 3600) return `${Math.floor(rounded / 3600)}h ${Math.floor(rounded % 3600 / 60)}m`
+  if (rounded >= 60) return `${Math.floor(rounded / 60)}m ${rounded % 60}s`
+  return `${value < 10 ? Number(value.toFixed(1)) : rounded}s`
+}
 
 export function ProcessingDiagnostics({ videoId }: { videoId: string }) {
   const [data, setData] = useState<Diagnostics | null>(null)
@@ -18,20 +20,25 @@ export function ProcessingDiagnostics({ videoId }: { videoId: string }) {
     const controller = new AbortController()
     setData(null); setError("")
     readJson<Diagnostics>(`/api/videos/${encodeURIComponent(videoId)}/diagnostics`, controller.signal).then(setData)
-      .catch(reason => { if (reason.name !== "AbortError") setError("Processing measurements unavailable.") })
+      .catch(reason => { if (reason.name !== "AbortError") setError("Processing times unavailable.") })
     return () => controller.abort()
   }, [videoId])
+  const stages = (data?.stages || []).filter(stage => stage.duration_seconds != null && Number.isFinite(stage.duration_seconds) && stage.duration_seconds >= 0)
+  const total = stages.reduce((sum, stage) => sum + stage.duration_seconds!, 0)
+  const slices = stages.map((stage, index) => ({ label: stage.label, value: stage.duration_seconds!, color: CHART_COLORS[index % CHART_COLORS.length] }))
   return <section className="processing-diagnostics" aria-label="Processing diagnostics">
-    <header><h2><Workflow />Processing</h2><span>{data?.model || "Saved measurements"}</span></header>
-    {error ? <p>{error}</p> : !data ? <p>Loading measurements...</p> : <>
-      <div className="diagnostic-kpis">
-        <article><Clock3 /><span>Local processing</span><strong>{duration(data.local_processing_seconds)}</strong></article>
-        <article><Cpu /><span>API recording span</span><strong>{duration(data.analysis_recording_span_seconds)}</strong></article>
-        <article><CircleDollarSign /><span>Estimated API cost</span><strong>{data.estimated_cost_usd == null ? "Not recorded" : `$${data.estimated_cost_usd.toFixed(4)}`}{Boolean(data.unpriced_attempts) && "+"}</strong></article>
-      </div>
-      <div className="stage-durations">{data.stages.length ? data.stages.map(stage => <div key={stage.id}><span>{stage.label}</span><strong>{duration(stage.duration_seconds)}</strong></div>) : <p>No saved stage timings.</p>}</div>
-      <div className="token-metrics"><span>Input <strong>{tokens(data.input_tokens)}</strong></span><span>Output <strong>{tokens(data.output_tokens)}</strong></span><span>{data.attempts} recorded attempts</span></div>
-      <p className="diagnostic-note">API span runs from the first to the last saved result; per-request latency and queue wait were not recorded. Cost is a saved estimate{data.unpriced_attempts ? `; ${data.unpriced_attempts} attempts are unpriced` : ""}.</p>
+    <header><h2>Processing time</h2></header>
+    {error ? <p className="analytics-empty">{error}</p> : !data ? <div className="analytics-chart-loading" aria-label="Loading processing times" /> : <>
+      {stages.length ? <div className="processing-chart-layout">
+        <DonutChart slices={slices} label={`Processing time by stage, ${duration(total)} total`} center={duration(total)} caption="total" />
+        <table className="chart-legend"><caption className="sr-only">Processing time by stage</caption><thead className="sr-only"><tr><th scope="col">Stage</th><th scope="col">Time</th><th scope="col">Share</th></tr></thead><tbody>
+          {stages.map((stage, index) => <tr key={stage.id}>
+            <th scope="row"><span className="chart-key" style={{ background: slices[index].color }} aria-hidden="true" />{stage.label}</th>
+            <td>{duration(stage.duration_seconds!)}</td><td>{total ? Math.round(stage.duration_seconds! / total * 100) : 0}%</td>
+          </tr>)}
+        </tbody></table>
+      </div> : <p className="analytics-empty">No processing timings yet.</p>}
+      {data.estimated_cost_usd != null && <div className="processing-cost"><span>API cost</span><strong>${data.estimated_cost_usd.toFixed(4)}{Boolean(data.unpriced_attempts) && "+"}</strong></div>}
     </>}
   </section>
 }

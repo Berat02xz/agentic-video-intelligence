@@ -13,7 +13,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from filelock import FileLock, Timeout
-from openai import OpenAIError
+from openai import APIStatusError, OpenAIError
 
 from preprocessing.storage import file_hash, load_json, save_json
 
@@ -259,16 +259,34 @@ def publish_results(folder: Path, items: list[dict], pending_ids: set | None = N
 
 def run_immediate(client, items: list[dict], folder: Path, settings: Settings) -> None:
     """Process sequentially for straightforward debugging and bounded memory usage."""
+    sent = received = 0
+    estimated_cost = 0.0
+
+    def metrics():
+        LOGGER.info("API_METRICS %s", json.dumps({"requests_sent": sent, "responses_received": received,
+                    "estimated_cost_usd": round(estimated_cost, 8) if estimated_cost is not None else None}, allow_nan=False))
+
+    metrics()
     for index, item in enumerate(items, start=1):
         LOGGER.info("Analyzing frame %d/%d: %s", index, len(items), item["source"]["scene_id"])
+        payload = request_body(item, folder, settings)
+        sent += 1
+        metrics()
         try:
-            body = client.responses.create(**request_body(item, folder, settings)).model_dump(mode="json")
+            body = client.responses.create(**payload).model_dump(mode="json")
         except OpenAIError as exception:
+            if isinstance(exception, APIStatusError):
+                received += 1
+            metrics()
             error, fatal = api_error(exception)
             save_result(folder, item, settings, "immediate", error=error)
             if fatal:
                 raise RuntimeError(error) from None
         else:
+            received += 1
+            cost = estimate_cost(body["usage"], settings.model, "immediate") if isinstance(body.get("usage"), dict) else None
+            estimated_cost = estimated_cost + cost if estimated_cost is not None and cost is not None else None
+            metrics()
             save_result(folder, item, settings, "immediate", body=body)
 
 

@@ -130,6 +130,9 @@ def api_error(error: Exception) -> tuple[str, bool]:
         nested = body.get("error")
         code = body.get("code") or (nested.get("code") if isinstance(nested, dict) else None)
         fatal = status in {400, 401, 403, 404} or code == "insufficient_quota"
+        if status == 401:
+            reason = "has expired" if code == "expired_secret_key" else "was rejected"
+            return f"OpenAI HTTP 401: the API key {reason}. Update OPENAI_API_KEY in the project .env file, then retry.", True
         message = f"OpenAI HTTP {status}; check API key, billing, model access, or request settings."
         return message, fatal
     if isinstance(error, APIConnectionError):

@@ -1,6 +1,6 @@
 import { ProcessingDiagnostics } from "@/components/processing-diagnostics"
 import { memo } from "react"
-import { DataTable } from "@/components/data-table"
+import { CharacterCoverage } from "@/components/character-coverage"
 import { SectionCards } from "@/components/section-cards"
 import type { Scene } from "@/lib/video"
 
@@ -11,7 +11,7 @@ export default memo(function AnalysisOverview({ scenes, videoId, references, onC
   return <section className="analysis-content" aria-label="Video analysis overview">
     <SectionCards scenes={scenes} />
     <div className="analysis-grid"><ProcessingDiagnostics videoId={videoId} />
-    <DataTable scenes={scenes} videoId={videoId} references={references} onCharacter={onCharacter} /></div>
+    <CharacterCoverage scenes={scenes} videoId={videoId} references={references} onCharacter={onCharacter} /></div>
   </section>
 })
 

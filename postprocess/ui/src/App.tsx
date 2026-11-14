@@ -4,6 +4,8 @@ import { AppSidebar } from "@/components/app-sidebar"
 import { SiteHeader } from "@/components/site-header"
 import { SceneBrowser } from "@/components/scene-browser"
 import { SceneTimeline } from "@/components/scene-timeline"
+import { WorkspaceDock, type WorkspacePanel } from "@/components/workspace-dock"
+import { CharacterWeb } from "@/components/character-web"
 import { SceneInfo } from "@/components/scene-info"
 import { VideoPlayer, type SeekRequest } from "@/components/video-player"
 import { AmbientVideo } from "@/components/ambient-video"
@@ -38,8 +40,7 @@ function initialPreferences(): Preferences {
 export default function App() {
   const [preferences, setPreferences] = useState(initialPreferences)
   const [view, setView] = useState("explorer")
-  const [inspector, setInspector] = useState("")
-  const [inspectorTop, setInspectorTop] = useState(25)
+  const [panel, setPanel] = useState<WorkspacePanel>("")
   const [playbackTime, setPlaybackTime] = useState(0)
   const [videos, setVideos] = useState<Video[]>([])
   const [videoId, setVideoId] = useState("")
@@ -59,10 +60,9 @@ export default function App() {
   const [loadedProjectId, setLoadedProjectId] = useState("")
   const [error, setError] = useState("")
   const [playHost, setPlayHost] = useState<HTMLDivElement | null>(null)
-  const [timeHost, setTimeHost] = useState<HTMLDivElement | null>(null)
   const [actionsHost, setActionsHost] = useState<HTMLDivElement | null>(null)
   const [previewPlaybackHost, setPreviewPlaybackHost] = useState<HTMLDivElement | null>(null)
-  const controlsHosts = useMemo(() => ({ play: playHost, time: timeHost, actions: actionsHost, preview: previewPlaybackHost }), [playHost, timeHost, actionsHost, previewPlaybackHost])
+  const controlsHosts = useMemo(() => ({ play: playHost, time: null, actions: actionsHost, preview: previewPlaybackHost }), [playHost, actionsHost, previewPlaybackHost])
   const search = useRef<HTMLInputElement>(null)
   const media = useRef<HTMLVideoElement>(null)
   const serial = useRef(0)
@@ -105,7 +105,7 @@ export default function App() {
     setLoading(switching || !scenes.length); setError("")
     if (switching) {
       setLoadedProjectId(""); setScenes([]); setSeekRequest(null); setRegistry({ characters: [] }); currentId.current = ""
-      setQuery(""); setCharacters([]); setScope("all"); setMode("video"); setLoopSceneId(null); setActiveId(""); setPlaybackTime(0); setInspector(""); setView("explorer")
+      setQuery(""); setCharacters([]); setScope("all"); setMode("video"); setLoopSceneId(null); setActiveId(""); setPlaybackTime(0); setPanel(""); setView("explorer")
     }
     if (!hasFrames) { setLoadedProjectId(video.video_id); setLoading(false); return () => controller.abort() }
     Promise.all([
@@ -186,10 +186,13 @@ export default function App() {
     const current = sceneAtTime(scenes, time)
     if (current && current.source.scene_id !== currentId.current) { currentId.current = current.source.scene_id; setActiveId(current.source.scene_id) }
   }, [scenes])
-  const resetFilters = useCallback(() => { setQuery(""); setCharacters([]); setScope("all") }, [])
-  const filterCharacter = useCallback((id: string) => { setCharacters(id ? [id] : []); setScope("all"); setView("explorer") }, [])
+  const resetFilters = useCallback(() => { setQuery(""); setCharacters([]); setScope("all"); setDebug(previous => previous.hideTimeline ? { ...previous, hideTimeline: false } : previous) }, [])
+  const revealTimeline = useCallback(() => setDebug(previous => previous.hideTimeline ? { ...previous, hideTimeline: false } : previous), [])
+  const changeQuery = useCallback((value: string) => { setQuery(value); if (value.trim()) revealTimeline() }, [revealTimeline])
+  const hideTimeline = useCallback(() => { setDebug(previous => ({ ...previous, hideTimeline: true })); search.current?.focus({ preventScroll: true }) }, [])
+  const filterCharacter = useCallback((id: string) => { revealTimeline(); setCharacters(id ? [id] : []); setScope("all"); setPanel(current => current === "characters" ? current : ""); setView("explorer") }, [revealTimeline])
   const faceSelected = useCallback((face: Face) => filterCharacter(face.character_id || "unknown"), [filterCharacter])
-  const searchContextWord = useCallback((word: string) => { setQuery(word); setView("explorer") }, [])
+  const searchContextWord = useCallback((word: string) => { changeQuery(word); setPanel(""); setView("explorer") }, [changeQuery])
   const seekTo = useCallback((time: number) => {
     const target = sceneAtTime(scenes, time)
     if (!target) return
@@ -197,11 +200,11 @@ export default function App() {
     currentId.current = target.source.scene_id; setActiveId(target.source.scene_id); setPlaybackTime(time)
     setSeekRequest({ time, serial: ++serial.current, play: false })
   }, [scenes, loopSceneId])
-  const openInspector = useCallback((panel: string, anchor?: HTMLElement) => {
-    const trigger = anchor || document.querySelector<HTMLElement>('[aria-label="Browse scenes"]')
-    const canvas = trigger?.closest<HTMLElement>(".canvas-frame")
-    if (trigger && canvas) setInspectorTop(Math.max(20, Math.min(trigger.getBoundingClientRect().top - canvas.getBoundingClientRect().top - canvas.clientTop, canvas.clientHeight - 178 - 320)))
-    setView("explorer"); setInspector(panel)
+  const openPanel = useCallback((next: WorkspacePanel) => { setView("explorer"); setPanel(next) }, [])
+  const changeView = useCallback((next: string) => { setPanel(""); setView(next) }, [])
+  const closePanel = useCallback(() => {
+    setPanel("")
+    document.querySelector<HTMLButtonElement>('.canvas-tool[aria-expanded="true"]')?.focus()
   }, [])
   useEffect(() => {
     const keyboard = (event: KeyboardEvent) => {
@@ -209,39 +212,38 @@ export default function App() {
       if (event.key === "/" && !event.ctrlKey && !event.metaKey && !editing) {
         event.preventDefault(); setView("explorer"); requestAnimationFrame(() => search.current?.focus())
       }
-      if (event.key === "Escape" && !event.defaultPrevented && !document.querySelector('[role="menu"], [role="listbox"]')) { setInspector(""); setView("explorer") }
+      // A focused tooltip can consume Escape; only nested menus should keep the dock open.
+      if (event.key === "Escape" && !document.querySelector('[role="menu"], [role="listbox"], [data-project-menu][data-open="true"]')) { closePanel(); setView("explorer") }
     }
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)")
     const respectMotion = () => { if (motion.matches) setPreferences(previous => ({ ...previous, autoplay: false })) }
     motion.addEventListener("change", respectMotion); document.addEventListener("keydown", keyboard)
     return () => { document.removeEventListener("keydown", keyboard); motion.removeEventListener("change", respectMotion) }
-  }, [])
+  }, [closePanel])
 
-  return <TooltipProvider><div className="video-studio" data-preparing={preparing} data-status-position={debug.position} data-reduced-motion={debug.reducedMotion} data-switching={switchingProject} data-timeline-hidden={debug.hideTimeline} data-video-blur={debug.blurVideo === null ? "auto" : debug.blurVideo ? "on" : "off"}>
+  return <TooltipProvider><div className="video-studio" data-panel-open={Boolean(panel)} data-preparing={preparing} data-status-position={debug.position} data-reduced-motion={debug.reducedMotion} data-switching={switchingProject} data-timeline-hidden={debug.hideTimeline} data-video-blur={debug.blurVideo === null ? "auto" : debug.blurVideo ? "on" : "off"}>
     <main className="canvas-frame" aria-label="Video analysis canvas">
       {preparing && video ? <AmbientVideo key={video.video_id} video={video} playbackHost={previewPlaybackHost} /> : loading || (video && loadedProjectId !== videoId && !error) ? <Skeleton className="canvas-loading" /> : video && scene ? <VideoPlayer key={videoId} video={video} scenes={scenes} timelineScenes={filtered} loopSceneId={loopSceneId} scene={scene}
-        mode={(view === "explorer" && !processingBusy) || view === "settings" ? mode : "inactive"} autoplay={preferences.autoplay} fit={false}
+        mode={(view === "explorer" && !panel && !processingBusy) || view === "settings" ? mode : "inactive"} autoplay={preferences.autoplay} fit={false}
         seekRequest={seekRequest} onMode={setMode} onTime={updateTime} onFace={faceSelected}
         controlsHosts={controlsHosts} mediaRef={media} />
         : <Empty className="canvas-empty"><EmptyHeader><EmptyMedia variant="icon"><Film /></EmptyMedia><EmptyTitle>A little context changes everything.</EmptyTitle><EmptyDescription>Open the project picker to add a video or find your next moment.</EmptyDescription></EmptyHeader></Empty>}
-      {scene && !switchingProject && video?.has_analysis !== false && <SceneInfo key={`context-${videoId}`} scene={scene} query={appliedQuery} videoId={videoId} references={references} onCharacter={filterCharacter} onSearch={searchContextWord} />}
-      <SiteHeader videos={videos} videoId={videoId} onVideo={selectProject} onUpload={uploadVideo} onRename={renameProject} onResume={resumeProcessing} loading={switchingProject} preview={statusPreview} reducedMotion={debug.reducedMotion} onActivityChange={setProcessingBusy}
-        search={{ query, onQuery: setQuery, searchRef: search, resultCount: filtered.length, totalCount: scenes.length, filtered: hasFilters,
-          pending: searchPending, onReset: resetFilters, disabled: loading || !scene, controlsVisible: Boolean(hasFrames && !preparing && !loading && scene),
-          onPlayHost: setPlayHost, onTimeHost: setTimeHost, onActionsHost: setActionsHost, characterCount: characters.length, beam: debug.beam }} />
-      <AppSidebar videoId={videoId} references={references} view={view} characters={characters} inspector={view === "explorer" ? inspector : ""} scenes={scenes} onView={setView} onCharacter={filterCharacter} onInspector={openInspector} />
+      {scene && !switchingProject && video?.has_analysis !== false && <SceneInfo key={`context-${videoId}`} scene={scene} query={appliedQuery} videoId={videoId} references={references} onCharacter={filterCharacter} onSearch={searchContextWord} showRawJson={debug.showRawJson} />}
       {error && <Alert variant="destructive" className="canvas-error"><AlertCircle /><AlertTitle>Could not load analysis</AlertTitle><AlertDescription>{error}</AlertDescription></Alert>}
-      <section className="canvas-inspector" style={{ top: inspectorTop }} aria-label="Scene inspector" hidden={!inspector || view !== "explorer"}>
-        {inspector && view === "explorer" && <SceneBrowser scenes={filtered} total={scenes.length} videoId={videoId} activeId={scene?.source.scene_id || ""} loading={loading}
-          searchActive={Boolean(appliedQuery.trim())} characters={characters} scope={scope} counts={counts} pending={searchPending}
-          onScope={setScope} onCharacter={filterCharacter} onSelect={selectScene} onReset={resetFilters} />}
-      </section>
-      {view === "overview" && <section className="analysis-overlay @container/main" aria-label="Video analysis overview">
-        <div className="analysis-heading"><h1>Analysis overview</h1></div>
-        <div className="overview-content"><AnalyticsBoundary key={videoId}><AnalysisOverview scenes={scenes} videoId={videoId} references={references} onCharacter={filterCharacter} /></AnalyticsBoundary></div>
-      </section>}
       {view === "settings" && <WorkspaceSettings debug={debug} onChange={setDebug} onReset={() => setDebug(DEFAULT_DEBUG)} accent={accent} frames={loadedProjectId === videoId ? scenes.length : 0} loading={loading} job={video?.processing} onPlaybackHost={setPreviewPlaybackHost} preparing={preparing} />}
     </main>
-    {!loading && hasFrames && scenes.length > 0 && !debug.hideTimeline && <SceneTimeline key={`timeline-${videoId}`} scenes={filtered} total={scenes.length} searchActive={Boolean(appliedQuery.trim())} scene={scene} time={playbackTime} videoId={videoId} loopSceneId={loopSceneId} onSelect={selectScene} onLoop={loopScene} onSeek={seekTo} onReset={resetFilters} player={media} />}
+    <WorkspaceDock panel={panel} onClose={closePanel} joined={!debug.hideTimeline && !preparing && debug.position !== "center"} header={<SiteHeader videos={videos} videoId={videoId} onVideo={selectProject} onUpload={uploadVideo} onRename={renameProject} onResume={resumeProcessing} loading={switchingProject} preview={statusPreview} reducedMotion={debug.reducedMotion} onActivityChange={setProcessingBusy}
+        search={{ query, onQuery: changeQuery, searchRef: search, resultCount: filtered.length, totalCount: scenes.length, filtered: hasFilters,
+          navigation: <AppSidebar view={view} panel={panel} characters={characters} onView={changeView} onPanel={openPanel} />,
+          pending: searchPending, onReset: resetFilters, disabled: loading || !scene, controlsVisible: Boolean(hasFrames && !preparing && !loading && scene), panelOpen: Boolean(panel),
+          onPlayHost: setPlayHost, onActionsHost: setActionsHost, characterCount: characters.length, beam: debug.beam,
+          timelineVisible: !debug.hideTimeline && hasFrames && !loading && Boolean(scene), onHideTimeline: hideTimeline }} />} timeline={!loading && hasFrames && scenes.length > 0 && (!debug.hideTimeline || panel === "characters") && <SceneTimeline active={!panel || panel === "characters"} key={`timeline-${videoId}`} scenes={filtered} total={scenes.length} searchActive={Boolean(appliedQuery.trim())} scene={scene} time={playbackTime} videoId={videoId} loopSceneId={loopSceneId} onSelect={selectScene} onLoop={loopScene} onSeek={seekTo} onReset={resetFilters} player={media} />}>
+      {activePanel => activePanel === "scenes" ? <SceneBrowser scenes={filtered} total={scenes.length} videoId={videoId} activeId={scene?.source.scene_id || ""} loading={loading}
+        searchActive={Boolean(appliedQuery.trim())} characters={characters} scope={scope} counts={counts} pending={searchPending}
+        onScope={value => { revealTimeline(); setScope(value) }} onCharacter={filterCharacter} onSelect={selectScene} onReset={resetFilters} />
+        : activePanel === "characters" ? <CharacterWeb scenes={scenes} videoId={videoId} references={references} selected={characters} onCharacter={filterCharacter} />
+        : <div className="dock-analytics @container/main"><div className="analysis-heading"><h1>Analysis overview</h1></div>
+          <AnalyticsBoundary key={videoId}><AnalysisOverview scenes={scenes} videoId={videoId} references={references} onCharacter={filterCharacter} /></AnalyticsBoundary></div>}
+    </WorkspaceDock>
   </div></TooltipProvider>
 }

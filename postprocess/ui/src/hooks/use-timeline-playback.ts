@@ -142,7 +142,7 @@ export function useTimelinePlayback({ player, scenes, loopSceneId, mode, autopla
     const keyboard = (event: KeyboardEvent) => {
       if ((event.code !== "Space" && event.key !== " ") || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return
       if (event.target instanceof Element && event.target.closest('button, input, textarea, select, [contenteditable], [role="combobox"]')) return
-      if (document.querySelector('[role="menu"], [role="listbox"], [data-project-menu][data-open="true"], [data-character-web][data-state="open"]')) return
+      if (document.querySelector('[role="menu"], [role="listbox"], [data-project-menu][data-open="true"], .workspace-dock[data-expanded="true"]')) return
       event.preventDefault(); if (!event.repeat) actions.current?.toggle()
     }
     const hidden = () => { if (document.hidden) pause() }
