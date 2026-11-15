@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { accentForeground, chooseProjectAccent, contrastRatio, hslHex, projectAccentPlan, validAccentTheme, type PaletteColor } from "./project-accent"
+import { accentForeground, applyProjectAccent, chooseProjectAccent, contrastRatio, hslHex, projectAccentPlan, validAccentTheme, type PaletteColor } from "./project-accent"
 import type { Scene, Video } from "./video"
 
 const video: Video = { video_id: "fixture", title: "Film", source_path: "source.mp4", has_characters: false }
@@ -52,6 +52,16 @@ describe("automatic project accents", () => {
       const accent = hslHex(hue, .78, .70)
       expect(contrastRatio(accent, "#26271f")).toBeGreaterThanOrEqual(3)
       expect(contrastRatio(accent, accentForeground(accent))).toBeGreaterThanOrEqual(4.5)
+    }
+  })
+  it("keeps project accent text readable on white without changing filled highlights", () => {
+    for (const color of ["#ffffff", "#000000", "#eef080", "#ffaaaa", "#aaffaa", "#aaaaff"]) {
+      applyProjectAccent(color, true)
+      const style = document.documentElement.style
+      expect(style.getPropertyValue("--primary")).toBe(color)
+      expect(contrastRatio(style.getPropertyValue("--accent-ink"), "#f2f2ef")).toBeGreaterThanOrEqual(4.5)
+      applyProjectAccent(color)
+      expect(style.getPropertyValue("--accent-ink")).toBe(color)
     }
   })
 })

@@ -106,12 +106,21 @@ export function accentForeground(color: string) {
   return contrastRatio(color, "#000000") >= contrastRatio(color, "#ffffff") ? "#000000" : "#ffffff"
 }
 
-export function applyProjectAccent(color: string) {
+export function applyProjectAccent(color: string, whiteMode = false) {
   const style = document.documentElement.style
+  // Keep the sampled color for filled highlights, but darken accent text on white.
+  let ink = color
+  if (whiteMode) {
+    const channels = [1, 3, 5].map(offset => Number.parseInt(color.slice(offset, offset + 2), 16))
+    for (let mix = .05; contrastRatio(ink, "#f2f2ef") < 4.5 && mix <= 1; mix += .05) {
+      ink = `#${channels.map(channel => Math.round(channel * (1 - mix)).toString(16).padStart(2, "0")).join("")}`
+    }
+  }
   style.setProperty("--primary", color)
+  style.setProperty("--accent-ink", ink)
   style.setProperty("--primary-foreground", accentForeground(color))
-  style.setProperty("--ring", color)
-  style.setProperty("--chart-1", color)
+  style.setProperty("--ring", ink)
+  style.setProperty("--chart-1", ink)
   style.setProperty("--active-border", "color-mix(in srgb, var(--primary) 55%, transparent)")
   style.setProperty("--active-surface", "color-mix(in srgb, var(--primary) 8%, transparent)")
   style.setProperty("--status", color)

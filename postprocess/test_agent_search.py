@@ -1,0 +1,291 @@
+"""Offline checks for evidence boundaries, MCP, and the paid request loop."""
+
+import json
+import threading
+import unittest
+from functools import partial
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from .agent_search import search
+from .retrieval import VideoEvidence
+from .serve import ViewerHandler
+from .search_history import SearchMetrics, request_history
+
+
+def response(output):
+    return SimpleNamespace(model_dump=lambda **_: {"status": "completed", "output": output, "usage": {"input_tokens": 10, "output_tokens": 5}})
+
+
+def call(name="get_video_scenes", arguments=None):
+    return {"type": "function_call", "name": name, "call_id": "call_1", "arguments": json.dumps(arguments or {"offset": 0, "limit": 10})}
+
+
+def answer(kind="scenes", ids=None, text="Room matches."):
+    return {"type": "message", "content": [{"type": "output_text", "text": json.dumps({"kind": kind, "text": text, "scene_ids": ids or []})}]}
+
+
+class AgentSearchTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = TemporaryDirectory()
+        self.root = Path(self.temporary.name).resolve()
+        self.folder = self.root / "video"
+        (self.folder / "analysis").mkdir(parents=True)
+        (self.folder / "source.mp4").write_bytes(b"video")
+        (self.folder / "manifest.json").write_text(json.dumps({"source_path": "source.mp4", "metadata": {"duration": 30}}))
+        raw, frames = [], []
+        for i, setting in enumerate(["Kitchen", "Desert", "Kitchen"]):
+            scene_id = f"scene_{i + 1:04d}"
+            raw.append({"scene_id": scene_id, "start_time": i * 10, "end_time": i * 10 + 10})
+            frames.append({"status": "completed", "source": {"scene_id": scene_id}, "analysis": {"visual_summary": f"In a {setting}", "setting": setting, "characters": []}})
+        (self.folder / "scenes.json").write_text(json.dumps({"scenes": raw}))
+        (self.folder / "analysis/scenes_analysis.json").write_text(json.dumps({"frames": frames}))
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def test_search_paginates_and_context_stays_in_selected_video(self):
+        evidence = VideoEvidence(self.folder)
+        first = evidence.call("search_video_segments", {"query": "kitchen room", "offset": 0, "limit": 1})
+        self.assertEqual((first["total"], first["next_offset"]), (2, 1))
+        self.assertEqual(first["scenes"][0]["scene_id"], "scene_0001")
+        self.assertEqual(evidence.call("get_segment_context", {"scene_id": "scene_0003", "neighbors": 1})["scenes"][0]["scene_id"], "scene_0002")
+        with self.assertRaises(ValueError):
+            evidence.call("get_segment_context", {"scene_id": "../../.env", "neighbors": 1})
+        with self.assertRaises(ValueError):
+            evidence.call("get_video_scenes", {"offset": -1, "limit": 10})
+
+    def test_bridge_replays_tool_items_and_validates_selected_ids(self):
+        client = Mock()
+        client.responses.create.side_effect = [response([call()]), response([answer(ids=["scene_0003", "scene_0001", "scene_0001"])])]
+        events = []
+        result = search(self.folder, "this room", "scene_0001", 2, client=client, on_event=events.append)
+        self.assertEqual([e["phase"] for e in events], ["preparing", "waiting", "tool", "tool_result", "waiting", "validating"])
+        self.assertEqual(events[3]["scene_count"], 3)
+        self.assertEqual(events[2]["tool"], "get_video_scenes")
+        self.assertEqual(result["scene_ids"], ["scene_0001", "scene_0003"])
+        self.assertEqual(result["diagnostics"]["usage"]["requests"], 2)
+        sent = client.responses.create.call_args.kwargs
+        self.assertEqual(sent["reasoning"], {"effort": "none"})
+        self.assertFalse(sent["store"])
+        self.assertTrue(any(i.get("type") == "function_call_output" for i in sent["input"]))
+
+    def test_all_scene_tools_enforce_field_allowlist_and_dialogue_opt_in(self):
+        path = self.folder / "analysis/scenes_analysis.json"
+        frames = json.loads(path.read_text())["frames"]
+        frames[0]["analysis"].update({
+            "objects": ["teapot"], "subjects": ["person"], "visible_actions": ["pouring"],
+            "characters": [{"character_id": "identitysecret", "face_id": "facesecret", "appearance": "appearanceonly",
+                            "actions": ["stirring"]}],
+            "limitations": ["limitationonly"], "visible_text": ["signonly"], "dialogue_summary": "summaryonly",
+        })
+        frames[0]["source"]["dialogue_context"] = [{"start_time": 1, "end_time": 2, "text": "speechonly", "speaker": "speakersecret"}]
+        path.write_text(json.dumps({"frames": frames}))
+        evidence = VideoEvidence(self.folder)
+        allowed = {"scene_id", "start_time", "end_time", "has_visual_evidence", "has_dialogue_evidence",
+                   "visual_summary", "setting", "objects", "subjects", "visible_actions", "character_actions"}
+        for name, arguments in [
+            ("get_video_scenes", {"offset": 0, "limit": 1}),
+            ("search_video_segments", {"query": "teapot", "offset": 0, "limit": 1}),
+            ("get_segment_context", {"scene_id": "scene_0001", "neighbors": 0}),
+        ]:
+            with self.subTest(tool=name):
+                scene = evidence.call(name, arguments)["scenes"][0]
+                self.assertEqual(set(scene), allowed)
+                self.assertEqual(scene["character_actions"], ["stirring"])
+                self.assertTrue(scene["has_dialogue_evidence"])
+                spoken = evidence.call(name, arguments | {"include_dialogue": True})["scenes"][0]
+                self.assertEqual(spoken["dialogue"], [{"start_time": 1, "end_time": 2, "text": "speechonly"}])
+                self.assertEqual(set(spoken), allowed | {"dialogue"})
+        for word in ["identitysecret", "facesecret", "appearanceonly", "limitationonly", "signonly", "summaryonly", "speechonly"]:
+            self.assertEqual(evidence.call("search_video_segments", {"query": word, "offset": 0, "limit": 10})["total"], 0)
+        self.assertEqual(evidence.call("search_video_segments", {"query": "speechonly", "offset": 0, "limit": 10, "include_dialogue": True})["total"], 1)
+        for word in ["teapot", "person", "pouring", "stirring"]:
+            self.assertEqual(evidence.call("search_video_segments", {"query": word, "offset": 0, "limit": 10})["total"], 1)
+        with self.assertRaisesRegex(ValueError, "dialogue option"):
+            evidence.call("get_video_scenes", {"offset": 0, "limit": 1, "include_dialogue": "true"})
+
+    def test_bridge_sends_only_projected_evidence_to_model(self):
+        client = Mock()
+        client.responses.create.side_effect = [response([call()]), response([answer(ids=["scene_0001"])])]
+        search(self.folder, "room", None, 0, client=client)
+        sent = client.responses.create.call_args.kwargs
+        payload = json.loads(next(item["output"] for item in sent["input"] if item.get("type") == "function_call_output"))
+        scene = payload["scenes"][0]
+        self.assertIn("visual_summary", scene)
+        self.assertNotIn("characters", scene)
+        self.assertNotIn("dialogue", scene)
+        for tool in sent["tools"]:
+            if tool["name"] != "list_videos":
+                self.assertEqual(tool["parameters"]["properties"]["include_dialogue"]["type"], "boolean")
+                self.assertIn("include_dialogue", tool["parameters"]["required"])
+
+    def test_top_ten_and_measurements_across_repeated_reads(self):
+        raw = [{"scene_id": f"scene_{i:04d}", "start_time": i, "end_time": i + 1} for i in range(1, 13)]
+        (self.folder / "scenes.json").write_text(json.dumps({"scenes": raw}))
+        metrics, client = SearchMetrics("all rooms"), Mock()
+        client.responses.create.side_effect = [response([call()]), response([call()]),
+            response([call(arguments={"offset": 10, "limit": 10})]),
+            response([answer(ids=[s["scene_id"] for s in reversed(raw)])])]
+        result = search(self.folder, "all rooms", None, 0, client=client, metrics=metrics)
+        self.assertEqual(result["scene_ids"], [s["scene_id"] for s in raw[2:]])
+        metrics.save(self.folder, "completed", result)
+        row = request_history(self.folder)["requests"][0]
+        self.assertEqual((row["tool_calls"], row["scenes_read"], row["scenes_returned"]), (3, 12, 10))
+        self.assertEqual([step["scenes_read"] for step in row["tools"]], [10, 10, 2])
+        self.assertEqual(len(row["model_calls"]), 4)
+        self.assertAlmostEqual(row["estimated_cost_usd"], .000014)
+        with self.assertRaises(ValueError):
+            VideoEvidence(self.folder).call("get_video_scenes", {"offset": 0, "limit": 11})
+
+    def test_rejects_unknown_and_unretrieved_citations(self):
+        for ids, text in [(["invented"], "Unknown"), ([], "See scene_9999"), (["scene_0003"], "Not inspected")]:
+            client = Mock()
+            client.responses.create.side_effect = [response([call(arguments={"offset": 0, "limit": 1})]), response([answer(ids=ids, text=text)])]
+            with self.assertRaisesRegex(ValueError, "unavailable evidence"):
+                search(self.folder, "question", "scene_0001", 0, client=client)
+
+    def test_evidence_budgets_can_be_adjusted_independently(self):
+        client = Mock()
+        with patch.dict("os.environ", {"OPENAI_SEARCH_MAX_TOOL_CHARS": "1", "OPENAI_SEARCH_MAX_EVIDENCE_CHARS": "100000"}):
+            client.responses.create.return_value = response([call()])
+            with self.assertRaisesRegex(ValueError, "per-result search budget"):
+                search(self.folder, "room", None, 0, client=client)
+        with patch.dict("os.environ", {"OPENAI_SEARCH_MAX_TOOL_CHARS": "100000", "OPENAI_SEARCH_MAX_EVIDENCE_CHARS": "1"}):
+            with self.assertRaisesRegex(ValueError, "total search budget"):
+                search(self.folder, "room", None, 0, client=client)
+        with patch.dict("os.environ", {"OPENAI_SEARCH_MAX_TOOL_CHARS": "100000", "OPENAI_SEARCH_MAX_EVIDENCE_CHARS": "200000"}):
+            client.responses.create.side_effect = [response([call()]), response([answer(ids=["scene_0001"])])]
+            self.assertEqual(search(self.folder, "room", None, 0, client=client)["scene_ids"], ["scene_0001"])
+        for invalid in ("0", "-1", "many"):
+            with patch.dict("os.environ", {"OPENAI_SEARCH_MAX_TOOL_CHARS": invalid}):
+                with self.assertRaisesRegex(ValueError, "positive integer"):
+                    search(self.folder, "room", None, 0, client=Mock())
+
+    def test_sdk_tool_call_aliases_survive_replay(self):
+        from openai.types.responses import Response
+        first = Response.model_construct(id="response_test", status="completed", output=[
+            {**call(), "async": False}], usage=None)
+        # Validate a real SDK item so async_ is serialized under its API name.
+        from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
+        first.output = [ResponseFunctionToolCall(**{**call(), "async": False})]
+        client = Mock()
+        client.responses.create.side_effect = [first, response([answer(ids=["scene_0001"])])]
+        search(self.folder, "room", None, 0, client=client)
+        replay = client.responses.create.call_args.kwargs["input"]
+        tool = next(i for i in replay if i.get("type") == "function_call")
+        self.assertIn("async", tool)
+        self.assertNotIn("async_", tool)
+
+    def test_duration_answer_and_missing_visual_evidence(self):
+        (self.folder / "analysis/scenes_analysis.json").unlink()
+        self.assertEqual(VideoEvidence(self.folder).overview()["analyzed_scenes"], 0)
+        client = Mock()
+        client.responses.create.side_effect = [response([dict(call("list_videos"), arguments="{}")]), response([answer("answer", text="The video ends at 00:30.")])]
+        self.assertEqual(search(self.folder, "when does it end", None, 0, client=client)["kind"], "answer")
+
+    def test_tool_budget_and_incomplete_responses_stop(self):
+        client = Mock()
+        client.responses.create.return_value = response([call()])
+        with self.assertRaisesRegex(ValueError, "step limit"):
+            search(self.folder, "question", None, 0, client=client)
+        client.responses.create.return_value = SimpleNamespace(model_dump=lambda **_: {"status": "incomplete", "output": []})
+        with self.assertRaisesRegex(ValueError, "could not complete"):
+            search(self.folder, "question", None, 0, client=client)
+
+    def test_http_stream_delivers_progress_before_completion(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), partial(ViewerHandler, data_dir=self.root))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        release = threading.Event()
+        def provider(*args, on_event=None, **kwargs):
+            on_event({"phase": "waiting", "label": "Waiting for response", "seconds": 0})
+            if not release.wait(3):
+                raise ValueError("Test did not release the response")
+            return {"kind": "answer", "text": "Done", "scene_ids": []}
+        connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            with patch("postprocess.agent_search.search", side_effect=provider):
+                connection.request("POST", "/api/videos/video/search", json.dumps({"question": "question"}),
+                                   {"Content-Type": "application/json", "Accept": "application/x-ndjson"})
+                result = connection.getresponse()
+                self.assertEqual(result.status, 200)
+                self.assertIn("application/x-ndjson", result.getheader("Content-Type"))
+                first = json.loads(result.readline())
+                self.assertEqual(first["type"], "activity")
+                self.assertFalse(release.is_set())
+                release.set()
+                self.assertEqual(json.loads(result.readline())["type"], "result")
+            connection.close()
+            connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            with patch("postprocess.agent_search.search", side_effect=ValueError("Budget reached")):
+                connection.request("POST", "/api/videos/video/search", json.dumps({"question": "question"}),
+                                   {"Content-Type": "application/json", "Accept": "application/x-ndjson"})
+                result = connection.getresponse()
+                self.assertEqual(json.loads(result.readline()), {"type": "error", "data": {"error": "Budget reached"}})
+        finally:
+            release.set(); connection.close(); server.shutdown(); server.server_close(); thread.join()
+
+    def test_http_mcp_and_search_validation_never_call_provider(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), partial(ViewerHandler, data_dir=self.root))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        def post(suffix, payload, origin=None):
+            connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                headers = {"Content-Type": "application/json"}
+                if origin:
+                    headers["Origin"] = origin
+                connection.request("POST", f"/api/videos/video/{suffix}", json.dumps(payload), headers)
+                result = connection.getresponse()
+                return result.status, json.loads(result.read() or "null")
+            finally:
+                connection.close()
+        try:
+            code, body = post("mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+            self.assertEqual((code, body["result"]["protocolVersion"]), (200, "2025-06-18"))
+            self.assertEqual(post("mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"})[0], 202)
+            code, body = post("mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            self.assertEqual(len(body["result"]["tools"]), 4)
+            with patch("postprocess.agent_search.search") as provider:
+                self.assertEqual(post("search", {"question": " "})[0], 400)
+                self.assertEqual(post("search", {"question": "test", "playback_time": float("nan")})[0], 400)
+                self.assertEqual(post("search", {"question": "test"}, "https://other.example")[0], 403)
+                provider.assert_not_called()
+                provider.return_value = {"kind": "answer", "text": "Ends at 00:30", "scene_ids": []}
+                self.assertEqual(post("search", {"question": "when does it end"})[1]["text"], "Ends at 00:30")
+                class RejectedKey(Exception):
+                    status_code = 401
+                provider.side_effect = RejectedKey("provider private error")
+                code, body = post("search", {"question": "question"})
+                self.assertEqual(code, 502)
+                self.assertIn("rejected the API key", body["error"])
+                self.assertNotIn("private", body["error"])
+            connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                connection.request("GET", "/api/videos/video/search-history?limit=1")
+                result = connection.getresponse()
+                history = json.loads(result.read())
+                self.assertEqual(result.status, 200)
+                self.assertEqual((history["total"], history["next_offset"]), (2, 1))
+                self.assertEqual(history["requests"][0]["status"], "failed")
+                connection.request("GET", "/api/videos/video/search-history?offset=-1")
+                result = connection.getresponse()
+                self.assertEqual(result.status, 400)
+                result.read()
+                connection.request("GET", "/api/videos/missing/search-history")
+                result = connection.getresponse()
+                self.assertEqual(result.status, 404)
+                result.read()
+            finally:
+                connection.close()
+        finally:
+            server.shutdown(); server.server_close(); thread.join()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -46,7 +46,7 @@ beforeEach(() => {
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {})
   vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {})
   vi.stubGlobal("fetch", vi.fn(async (url: string) => ({ ok: true, json: async () => url === "/api/videos"
-    ? { videos: [video] } : url.endsWith("diagnostics") ? { stages: [{ id: "faces", label: "Face matching", duration_seconds: 3, status: "completed" }], local_processing_seconds: 3, analysis_recording_span_seconds: 10, estimated_cost_usd: .0123, unpriced_attempts: 0, input_tokens: 100, output_tokens: 20, attempts: 3, modes: ["immediate"], model: "fixture-model" } : url.endsWith("characters.json")
+    ? { videos: [video] } : url.endsWith("search-history") ? { requests: [], total: 0, next_offset: null } : url.endsWith("diagnostics") ? { stages: [{ id: "faces", label: "Face matching", duration_seconds: 3, status: "completed" }], local_processing_seconds: 3, analysis_recording_span_seconds: 10, estimated_cost_usd: .0123, unpriced_attempts: 0, input_tokens: 100, output_tokens: 20, attempts: 3, modes: ["immediate"], model: "fixture-model" } : url.endsWith("characters.json")
       ? { characters: [{ character_id: "character_001", reference_path: "faces/character_001.jpg" }] }
       : { frames: structuredClone(scenes), summary: { completed: 3 } } })))
 })
@@ -73,6 +73,110 @@ function player(overrides = {}) {
     onMode, onTime, onSelect, onFace: vi.fn(), ...overrides }
   return { ...render(<VideoPlayer {...props} />), props, onTime, onMode, onSelect }
 }
+
+describe("agentic search", () => {
+  it("filters locally until Send, then applies returned scene IDs", async () => {
+    await openWorkspace()
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!
+    vi.mocked(fetch).mockImplementation(async (...args) => String(args[0]).endsWith("/search")
+      ? { ok: true, json: async () => ({ kind: "scenes", text: "Matching room scenes.", scene_ids: ["scene_0003"] }) } as Response : originalFetch(...args))
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "all scenes in this room" } })
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/search"))).toHaveLength(0)
+    fireEvent.click(screen.getByRole("button", { name: "Play video" }))
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/search"))).toHaveLength(0)
+    fireEvent.click(screen.getByRole("button", { name: "Send agentic search" }))
+    await screen.findByRole("region", { name: "Agent response" })
+    await waitFor(() => expect(within(screen.getByRole("region", { name: "Scene timeline" })).getAllByRole("button", { name: /^Jump to/ })).toHaveLength(1))
+    const sent = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith("/search"))!
+    expect(JSON.parse(sent[1]!.body as string).current_scene_id).toBe("scene_0001")
+    expect(screen.getByRole("searchbox").getAttribute("value")).toBe("all scenes in this room")
+  })
+  it("renders inline citations as scene pills and seeks outside the literal question filter", async () => {
+    const node = await openWorkspace()
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!
+    vi.mocked(fetch).mockImplementation(async (...args) => String(args[0]).endsWith("/search")
+      ? { ok: true, json: async () => ({ kind: "answer", text: "It ends in scene_0003. <img src=x>", scene_ids: ["scene_0003"] }) } as Response : originalFetch(...args))
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "when does it end" } })
+    fireEvent.submit(screen.getByRole("form", { name: "Search video context" }))
+    const citation = await screen.findByRole("button", { name: "Go to Scene 03 at 00:20" })
+    expect(document.querySelector(".agent-response img")).toBeNull()
+    fireEvent.click(citation)
+    await waitFor(() => expect(node.currentTime).toBe(20))
+    expect(screen.getByRole("region", { name: "Agent response" })).toBeTruthy()
+  })
+  it("shows live tool activity before completion and retains history with the answer", async () => {
+    await openWorkspace()
+    let controller!: ReadableStreamDefaultController<Uint8Array>
+    const body = new ReadableStream<Uint8Array>({ start(value) { controller = value } })
+    const emit = (type: string, data: unknown) => controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ type, data })}\n`))
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!
+    vi.mocked(fetch).mockImplementation(async (...args) => String(args[0]).endsWith("/search")
+      ? new Response(body, { headers: { "Content-Type": "application/x-ndjson" } }) : originalFetch(...args))
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "desert scenes" } })
+    fireEvent.click(screen.getByRole("button", { name: "Send agentic search" }))
+    await act(async () => emit("activity", { phase: "waiting", label: "Waiting for response", seconds: .1, round: 1 }))
+    expect(document.querySelector(".canvas-frame > .video-agent-beam")).toBeTruthy()
+    expect(document.querySelector(".studio-shell > .video-agent-beam-outer")).toBeTruthy()
+    expect(screen.queryByRole("button", { name: /Pause search|Resume search|Clear search and filters|Send agentic search|Show agent activity|Waiting for response/ })).toBeNull()
+    expect(screen.getByText("Preparing evidence tools…")).toBeTruthy()
+    await act(async () => {
+      emit("activity", { phase: "tool", label: "Searching scenes", tool: "search_video_segments", call_id: "c1", arguments: { query: "desert", offset: 0, limit: 10 }, seconds: 1 })
+      emit("activity", { phase: "tool_result", label: "Read 2 scenes", tool: "search_video_segments", call_id: "c1", characters: 500, scene_count: 2, seconds: 1.1 })
+      emit("activity", { phase: "waiting", label: "Waiting for response", seconds: 1.2, round: 2 })
+    })
+    expect(screen.getByRole("list", { name: "Agent activity history" })).toBeTruthy()
+    expect(screen.getByText("search_video_segments")).toBeTruthy()
+    expect(screen.getByText(/Read 2 scenes/)).toBeTruthy()
+    await act(async () => { emit("result", { kind: "scenes", text: "Desert scenes", scene_ids: ["scene_0001"] }); controller.close() })
+    await screen.findByRole("region", { name: "Agent response" })
+    expect(document.querySelector(".video-agent-beam")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Activity · 1" }))
+    expect(screen.getByRole("list", { name: "Agent activity history" })).toBeTruthy()
+  })
+  it("keeps a pending request running without cancel or send controls", async () => {
+    await openWorkspace()
+    let resolve!: (value: Response) => void
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!
+    vi.mocked(fetch).mockImplementation(async (...args) => String(args[0]).endsWith("/search")
+      ? new Promise<Response>(done => { resolve = done }) : originalFetch(...args))
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "room" } })
+    fireEvent.click(screen.getByRole("button", { name: "Send agentic search" }))
+    expect(screen.getByRole("searchbox").hasAttribute("readonly")).toBe(true)
+    expect(document.querySelector(".video-agent-beam")).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "Clear search and filters" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "Send agentic search" })).toBeNull()
+    fireEvent.keyDown(screen.getByRole("searchbox"), { key: "Escape" })
+    expect(document.querySelector(".video-agent-beam")).toBeTruthy()
+    await act(async () => resolve({ ok: true, json: async () => ({ kind: "answer", text: "Completed answer", scene_ids: [] }) } as Response))
+    expect(await screen.findByText("Completed answer")).toBeTruthy()
+    expect(document.querySelector(".video-agent-beam")).toBeNull()
+  })
+  it("refreshes Analysis history when a search finishes while Analysis is already open", async () => {
+    await openWorkspace()
+    let finish!: (value: Response) => void
+    let completed = false
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!
+    vi.mocked(fetch).mockImplementation(async (...args) => {
+      const url = String(args[0])
+      if (url.endsWith("/search")) return new Promise<Response>(resolve => { finish = resolve })
+      if (url.endsWith("/search-history")) return { ok: true, json: async () => ({ total: completed ? 1 : 0, next_offset: null, requests: completed ? [{
+        request_id: "finished", created_at: "2026-11-15T10:00:00Z", question: "Recorded search", status: "completed", seconds: 2,
+        tool_calls: 1, scenes_read: 3, scenes_returned: 1, estimated_cost_usd: .000123, model_calls: [], tools: [],
+      }] : [] }) } as Response
+      return originalFetch(...args)
+    })
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "Find the desert" } })
+    fireEvent.click(screen.getByRole("button", { name: "Send agentic search" }))
+    fireEvent.click(screen.getByRole("button", { name: "Analysis overview" }))
+    await screen.findByText("No agent requests recorded yet.")
+    await act(async () => {
+      completed = true
+      finish({ ok: true, json: async () => ({ kind: "scenes", text: "Found scenes", scene_ids: ["scene_0001"] }) } as Response)
+    })
+    expect(await screen.findByText("Recorded search")).toBeTruthy()
+    expect(within(screen.getByRole("region", { name: "Agent request history" })).getByText("$0.000123")).toBeTruthy()
+  })
+})
 
 describe("character portraits and timeline", () => {
   it("falls back from an unavailable saved portrait to its face crop, then to a placeholder", () => {
@@ -504,6 +608,7 @@ describe("workspace interactions", () => {
     await openWorkspace()
     const studio = document.querySelector(".video-studio")!
     const hide = () => {
+      if (screen.queryByRole("button", { name: "Send agentic search" })) fireEvent.click(screen.getByRole("button", { name: "Clear search and filters" }))
       fireEvent.click(screen.getByRole("button", { name: "Hide timeline" }))
       expect(studio.getAttribute("data-timeline-hidden")).toBe("true")
       expect(screen.queryByRole("button", { name: "Hide timeline" })).toBeNull()
@@ -512,6 +617,8 @@ describe("workspace interactions", () => {
     hide()
     fireEvent.change(screen.getByRole("searchbox"), { target: { value: "desert" } })
     expect(studio.getAttribute("data-timeline-hidden")).toBe("false")
+    expect(screen.getByRole("button", { name: "Send agentic search" })).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "Hide timeline" })).toBeNull()
     hide()
     fireEvent.click(within(screen.getByLabelText("Scene dialogue")).getByRole("button", { name: "Search scenes for Hello" }))
     expect(studio.getAttribute("data-timeline-hidden")).toBe("false")
@@ -903,6 +1010,21 @@ describe("workspace interactions", () => {
     await waitFor(() => expect(screen.getByLabelText("Current scene info").getAttribute("data-changing")).toBe("false"))
     expect(screen.getByLabelText("Scene summary").textContent).toContain("A person in the desert.")
   })
+  it("persists white mode independently of previews and follows theme changes from another tab", async () => {
+    await openWorkspace()
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }))
+    const toggle = screen.getByRole("switch", { name: "White mode" })
+    expect(toggle.getAttribute("aria-checked")).toBe("false")
+    fireEvent.click(toggle)
+    expect(document.documentElement.classList.contains("dark")).toBe(false)
+    expect(JSON.parse(localStorage.getItem("video-context-studio")!).theme).toBe("light")
+    fireEvent.click(screen.getByRole("switch", { name: "Show raw scene JSON" }))
+    fireEvent.click(screen.getByRole("button", { name: "Reset previews" }))
+    expect(toggle.getAttribute("aria-checked")).toBe("true")
+    act(() => window.dispatchEvent(new StorageEvent("storage", { key: "video-context-studio", newValue: JSON.stringify({ theme: "dark" }) })))
+    expect(toggle.getAttribute("aria-checked")).toBe("false")
+    expect(document.documentElement.classList.contains("dark")).toBe(true)
+  })
   it("keeps raw scene JSON off until enabled in admin tools and resets it with previews", async () => {
     await openWorkspace()
     fireEvent.focus(screen.getByLabelText("Current scene info"))
@@ -917,8 +1039,8 @@ describe("workspace interactions", () => {
     expect(screen.queryByText("Inspect scene JSON")).toBeNull()
     expect(toggle.getAttribute("aria-checked")).toBe("false")
   })
-  it("shows processing measurements instead of the face chart and filters character scenes", async () => {
-    const node = await openWorkspace()
+  it("shows processing measurements and agent requests in place of character coverage", async () => {
+    await openWorkspace()
     await userEvent.click(screen.getByRole("button", { name: "Analysis overview" }))
     await screen.findByText("$0.0123")
     expect(screen.queryByRole("button", { name: "Close analysis overview" })).toBeNull()
@@ -926,9 +1048,9 @@ describe("workspace interactions", () => {
     expect(screen.getByRole("table", { name: "Processing time by stage" })).toBeTruthy()
     expect(screen.queryByText("Faces across the video")).toBeNull()
     expect(HTMLMediaElement.prototype.pause).toHaveBeenCalled()
-    await userEvent.click(screen.getByRole("button", { name: "Explore unknown" }))
-    await waitFor(() => expect(node.currentTime).toBe(10))
-    expect(within(screen.getByLabelText("Scene thumbnails")).getAllByRole("button", { name: /^Jump to/ })).toHaveLength(1)
+    expect(screen.getByRole("region", { name: "Agent request history" })).toBeTruthy()
+    expect(await screen.findByText("No agent requests recorded yet.")).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "Explore unknown" })).toBeNull()
   })
   it("focuses the player search with slash and clears filters using Escape", async () => {
     await openWorkspace()

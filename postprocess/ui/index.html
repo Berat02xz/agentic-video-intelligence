@@ -3,7 +3,14 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark light" />
+    <meta name="color-scheme" content="dark" />
+    <script>
+      try {
+        const theme = JSON.parse(localStorage.getItem("video-context-studio") || "{}").theme === "light" ? "light" : "dark";
+        document.documentElement.classList.toggle("dark", theme === "dark");
+        document.querySelector('meta[name="color-scheme"]').content = theme;
+      } catch { /* Keep the default dark theme if storage is unavailable. */ }
+    </script>
     <title>Video Context · Scene workspace</title>
   </head>
   <body>

@@ -39,7 +39,7 @@ export const VideoPlayer = memo(function VideoPlayer({ video, scenes, timelineSc
   const playback = useTimelinePlayback({ player, scenes: timelineScenes, loopSceneId, mode, autoplay, seekRequest, onMode, onTime })
   const { time, duration, playing, notice } = playback
 
-  const playControl = <Button size="icon-sm" variant="default" className="play-button" aria-label={playing ? "Pause video" : "Play video"} title={playing ? "Pause video" : "Play video"} disabled={!src || !duration} onClick={playback.toggle}>{playing ? <Pause /> : <Play />}</Button>
+  const playControl = <Button type="button" size="icon-sm" variant="default" className="play-button" aria-label={playing ? "Pause video" : "Play video"} title={playing ? "Pause video" : "Play video"} disabled={!src || !duration} onClick={playback.toggle}>{playing ? <Pause /> : <Play />}</Button>
   const showHours = Math.round(duration) >= 3600
   const timeControl = <span className="player-time whitespace-nowrap tabular-nums" aria-label="Playback time">{formatTime(time, false, showHours)} <span className="text-muted-foreground">/ {formatTime(duration, false, showHours)}</span></span>
   const secondaryControls = <div className="player-actions">

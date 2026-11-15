@@ -19,22 +19,22 @@ function bar(value: WorkspaceActivity) {
     onReset={vi.fn()} onPlayHost={vi.fn()} onActionsHost={vi.fn()} projectPicker={null} />
 }
 
-it("beats only for a new scene count and stops on pause", () => {
+it("cuts the straight line only for a new scene count and stops on pause", () => {
   const initial = activity("scenes")
   const view = render(bar(initial))
-  expect(document.querySelector(".scene-beat-hit")).toBeNull()
+  expect(document.querySelector(".scene-cut-mark")).toBeNull()
   view.rerender(bar({ ...initial, sceneCount: 4 }))
-  const hit = document.querySelector(".scene-beat-hit")
+  const hit = document.querySelector(".scene-cut-mark")
   expect(hit).toBeTruthy()
   view.rerender(bar({ ...initial, sceneCount: 4 }))
-  expect(document.querySelector(".scene-beat-hit")).toBe(hit)
+  expect(document.querySelector(".scene-cut-mark")).toBe(hit)
   fireEvent.click(screen.getByRole("button", { name: "Pause status animation" }))
   view.rerender(bar({ ...initial, sceneCount: 5 }))
-  expect(document.querySelector(".scene-beat")!.getAttribute("data-paused")).toBe("true")
-  expect(document.querySelector(".scene-beat-hit")).toBe(hit)
+  expect(document.querySelector(".scene-cut-line")!.getAttribute("data-paused")).toBe("true")
+  expect(document.querySelector(".scene-cut-mark")).toBe(hit)
 })
 
-it("animates accent placeholders in frame previews without image requests and bounds the pile", () => {
+it("animates accent placeholders in frame previews without image requests and bounds the queue", () => {
   render(bar(activity("frames", true)))
   expect(screen.getAllByRole("listitem")).toHaveLength(8)
   expect(document.querySelector("img")).toBeNull()

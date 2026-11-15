@@ -14,7 +14,7 @@ function FaceArrival({ face, index, capacity, paused, videoId, preview }: {
   const age = index / Math.max(1, capacity - 1)
   const label = face.character_id.replace("character_", "Character ")
   return <span className="face-arrival" role="listitem" aria-hidden={!visible} data-paused={paused}
-    title={`${label} added to face bank`} style={{ "--face-x": `${index * 26}px`, "--face-scale": Math.max(.4, 1 - age * .45), "--face-opacity": visible ? 1 - age * .45 : 0 } as CSSProperties}>
+    title={`${label} added to face bank`} style={{ "--face-x": `${index * 40}px`, "--face-opacity": visible ? 1 - age * .65 : 0 } as CSSProperties}>
     {preview ? <span className="processing-placeholder" role="img" aria-label={label} /> : failed ? <UserRound aria-label={label} /> : <PreviewImage videoId={videoId} path={face.reference_path} alt={label} width={32} height={32}
       decoding="async" draggable={false} onError={() => setFailed(true)} />}
   </span>
@@ -46,7 +46,7 @@ export function LiveFaceStream({ faces = EMPTY, videoId, paused, preview = false
   useEffect(() => {
     const node = host.current
     if (!node) return
-    const measure = () => setCapacity(Math.max(1, Math.min(MAX_VISIBLE, Math.floor(((node.clientWidth || 160) - 32) / 26) + 1)))
+    const measure = () => setCapacity(Math.max(1, Math.min(MAX_VISIBLE, Math.floor(((node.clientWidth || 160) + 8) / 40))))
     const observer = new ResizeObserver(measure)
     observer.observe(node); measure()
     return () => observer.disconnect()

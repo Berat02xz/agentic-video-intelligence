@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -12,7 +13,7 @@ from threading import Lock
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from .diagnostics import project_diagnostics
 from .ingestion import ProcessingJobs, public_status, read_record
 from .previews import ensure_preview
@@ -124,6 +125,11 @@ class ViewerHandler(BaseHTTPRequestHandler):
                 self.send_ui_file(path)
             elif path == "/api/videos":
                 self.send_json({"videos": self.list_videos()})
+            elif re.fullmatch(r"/api/videos/([A-Za-z0-9_-]{1,128})/mcp", path):
+                self.send_response(405)
+                self.send_header("Allow", "POST")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
             elif match := re.fullmatch(r"/api/videos/([A-Za-z0-9_-]{1,128})/scenes", path):
                 folder = (self.data_dir / match[1]).resolve()
                 if not folder.is_relative_to(self.data_dir) or not stored_video(folder):
@@ -143,6 +149,22 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     self.send_error(404)
                     return
                 self.send_json(project_diagnostics(folder))
+            elif match := re.fullmatch(r"/api/videos/([A-Za-z0-9_-]{1,128})/search-history", path):
+                from .search_history import request_history
+                folder = (self.data_dir / match[1]).resolve()
+                if not folder.is_relative_to(self.data_dir) or not stored_video(folder):
+                    self.send_error(404)
+                    return
+                try:
+                    query = parse_qs(urlsplit(self.path).query)
+                    offset = int(query.get("offset", ["0"])[0])
+                    limit = int(query.get("limit", ["50"])[0])
+                    if offset < 0 or not 1 <= limit <= 100:
+                        raise ValueError()
+                except ValueError:
+                    self.send_json({"error": "Invalid history page."}, status=400)
+                    return
+                self.send_json(request_history(folder, offset, limit))
             elif path.startswith("/data/"):
                 self.send_video_file(path)
             else:
@@ -166,6 +188,9 @@ class ViewerHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self.allow_write():
+            return
+        if match := re.fullmatch(r"/api/videos/([A-Za-z0-9_-]{1,128})/(search|mcp)", urlsplit(self.path).path):
+            self.agent_request(match[1], match[2])
             return
         if match := re.fullmatch(r"/api/videos/([A-Za-z0-9_-]{1,128})/process", urlsplit(self.path).path):
             folder = (self.data_dir / match[1]).resolve()
@@ -231,6 +256,101 @@ class ViewerHandler(BaseHTTPRequestHandler):
         except (OSError, ValueError):
             LOGGER.exception("Could not upload video")
             self.send_json({"error": "Could not save the video. Check available disk space and try again."}, status=500)
+
+    def agent_request(self, video_id: str, operation: str):
+        """Keep keys and tool execution server-side; only Send invokes the provider."""
+        from .agent_search import SLOTS, search
+        from .retrieval import VideoEvidence
+        folder = (self.data_dir / video_id).resolve()
+        if not folder.is_relative_to(self.data_dir) or not stored_video(folder):
+            self.send_json({"error": "Video not found."}, status=404)
+            return
+        if urlsplit(f"http://{self.headers.get('Host', '')}").hostname not in {"127.0.0.1", "localhost", "::1"}:
+            self.send_json({"error": "Use the local workspace address."}, status=403)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 16384:
+                raise ValueError("Request is empty or too large.")
+            payload = json.loads(self.rfile.read(length))
+            if not isinstance(payload, dict):
+                raise ValueError("Expected a JSON object.")
+            if operation == "mcp":
+                version = self.headers.get("MCP-Protocol-Version")
+                if version and version != "2025-06-18":
+                    raise ValueError("Unsupported MCP protocol version.")
+                result = VideoEvidence(folder).rpc(payload)
+                if result is None:
+                    self.send_response(202); self.send_header("Content-Length", "0"); self.end_headers()
+                else:
+                    self.send_json(result)
+                return
+            question = payload.get("question")
+            current = payload.get("current_scene_id")
+            playback = payload.get("playback_time", 0)
+            if not isinstance(question, str) or not 1 <= len(question.strip()) <= 2000:
+                raise ValueError("Enter a question of up to 2,000 characters.")
+            if current is not None and (not isinstance(current, str) or len(current) > 128):
+                raise ValueError("Invalid current scene.")
+            if type(playback) not in {int, float} or not math.isfinite(playback) or playback < 0:
+                raise ValueError("Invalid playback time.")
+        except (ValueError, TypeError, OSError):
+            self.send_json({"error": "Enter a valid question and scene context (up to 2,000 characters)."}, status=400)
+            return
+        if not SLOTS.acquire(blocking=False):
+            self.send_json({"error": "Two searches are already running. Please try again shortly."}, status=429)
+            return
+        streaming = "application/x-ndjson" in self.headers.get("Accept", "")
+        from .search_history import SearchMetrics
+        metrics = SearchMetrics(question.strip())
+        run_status, run_result = "failed", None
+        def stream_event(kind, value):
+            self.wfile.write((json.dumps({"type": kind, "data": value}, ensure_ascii=False) + "\n").encode("utf-8"))
+            self.wfile.flush()
+        def fail(message, status):
+            metrics.save(folder, run_status, run_result)
+            if streaming:
+                try:
+                    stream_event("error", {"error": message})
+                except ConnectionError:
+                    pass
+            else:
+                self.send_json({"error": message}, status=status)
+        try:
+            if streaming:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+            result = search(folder, question.strip(), current, playback,
+                            on_event=(lambda event: stream_event("activity", event)) if streaming else None, metrics=metrics)
+            run_status, run_result = "completed", result
+            metrics.save(folder, run_status, result)
+            if streaming:
+                stream_event("result", result)
+            else:
+                self.send_json(result)
+        except ConnectionError:
+            run_status = "disconnected"
+            pass  # A cleared request stops the loop on its next progress write.
+        except ValueError as error:
+            fail(str(error), 422)
+        except ImportError:
+            fail("Install the processing requirements to enable agentic search.", 503)
+        except Exception as error:
+            # Provider errors may contain credentials or submitted evidence; never echo them.
+            status = getattr(error, "status_code", None)
+            message = {401: "OpenAI rejected the API key. Update OPENAI_API_KEY in the server environment or repository .env file, then restart the server.",
+                       403: "The API key does not have access to this model or project.",
+                       429: "OpenAI quota or rate limit reached. Check billing or try again shortly."}.get(status,
+                       "OpenAI search failed. Check model access or the server connection and try again.")
+            fail(message, 502)
+        finally:
+            metrics.save(folder, run_status, run_result)
+            SLOTS.release()
 
     def do_PATCH(self):
         if not self.allow_write():

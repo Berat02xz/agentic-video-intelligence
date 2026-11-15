@@ -3,13 +3,16 @@ import { Switch } from "@/components/ui/switch"
 import type { ProcessingStatus } from "@/lib/video"
 import { DEFAULT_BEAM, type BeamSettings } from "@/lib/beam-settings"
 import { WorkspaceBeamSettings } from "./workspace-beam-settings"
+import type { AgentState } from "@/hooks/use-agent-search"
+import { AgentRequestHistory } from "@/components/agent-request-history"
 
 export type StatusPreview = "live" | "idle" | "upload" | "scenes" | "frames" | "transcription" | "faces" | "analysis" | "ready" | "failed"
 export interface WorkspaceDebug {
   status: StatusPreview; progress: number; position: "auto" | "center" | "top"; color: string; reducedMotion: boolean
   beam: BeamSettings; hideTimeline: boolean; blurVideo: boolean | null; showRawJson: boolean
+  agent: "live" | "thinking" | "waiting" | "tool" | "scenes" | "answer" | "error"
 }
-export const DEFAULT_DEBUG: WorkspaceDebug = { status: "live", progress: .42, position: "auto", color: "", reducedMotion: false, beam: DEFAULT_BEAM, hideTimeline: false, blurVideo: null, showRawJson: false }
+export const DEFAULT_DEBUG: WorkspaceDebug = { status: "live", progress: .42, position: "auto", color: "", reducedMotion: false, beam: DEFAULT_BEAM, hideTimeline: false, blurVideo: null, showRawJson: false, agent: "live" }
 
 export function previewProcessing(debug: WorkspaceDebug): ProcessingStatus | null | undefined {
   if (debug.status === "live") return undefined
@@ -30,14 +33,18 @@ interface Props {
   accent: { color: string; samples: number; status: string; recompute: () => void }
   frames: number; loading: boolean; job?: ProcessingStatus | null
   onPlaybackHost: (node: HTMLDivElement | null) => void; preparing: boolean
+  agentState?: AgentState
+  videoId?: string
+  whiteMode: boolean; onWhiteModeChange: (enabled: boolean) => void
 }
-export function WorkspaceSettings({ debug, onChange, onReset, accent, frames, loading, job, onPlaybackHost, preparing }: Props) {
+export function WorkspaceSettings({ debug, onChange, onReset, accent, frames, loading, job, onPlaybackHost, preparing, agentState, videoId, whiteMode, onWhiteModeChange }: Props) {
   const update = (patch: Partial<WorkspaceDebug>) => onChange({ ...debug, ...patch })
   const beamChanged = Object.entries(DEFAULT_BEAM).some(([key, value]) => debug.beam[key as keyof BeamSettings] !== value)
-  const previewing = debug.status !== "live" || debug.position !== "auto" || Boolean(debug.color) || debug.reducedMotion || beamChanged || debug.hideTimeline || debug.blurVideo !== null || debug.showRawJson
+  const previewing = debug.agent !== "live" || debug.status !== "live" || debug.position !== "auto" || Boolean(debug.color) || debug.reducedMotion || beamChanged || debug.hideTimeline || debug.blurVideo !== null || debug.showRawJson
   return <section className="workspace-settings" aria-label="Workspace settings">
     <header className="settings-heading"><h1>Admin tools</h1><button className="settings-reset" onClick={onReset} disabled={!previewing} aria-label="Reset previews" title="Reset previews"><RotateCcw size={14} /></button></header>
     <div className="settings-basics">
+      <label className="settings-row">White mode<Switch aria-label="White mode" checked={whiteMode} onCheckedChange={onWhiteModeChange} /></label>
       <div className="settings-row"><span>Playback</span><div ref={onPlaybackHost} /></div>
       <label className="settings-row">Blur video<Switch aria-label="Blur video" checked={debug.blurVideo ?? preparing} onCheckedChange={blurVideo => update({ blurVideo })} /></label>
       <label className="settings-row">Hide timeline<Switch aria-label="Hide timeline" checked={debug.hideTimeline} onCheckedChange={hideTimeline => update({ hideTimeline })} /></label>
@@ -50,6 +57,16 @@ export function WorkspaceSettings({ debug, onChange, onReset, accent, frames, lo
       </select></label>
       {!["live", "idle", "ready", "failed"].includes(debug.status) && <label className="settings-progress">Progress <output>{Math.round(debug.progress * 100)}%</output><input aria-label="Preview progress" type="range" min="0" max="100" value={Math.round(debug.progress * 100)} onChange={event => update({ progress: Number(event.target.value) / 100 })} /></label>}
       <label className="settings-row">Position<select aria-label="Status position" value={debug.position} onChange={event => update({ position: event.target.value as WorkspaceDebug["position"] })}><option value="auto">Auto</option><option value="center">Center</option><option value="top">Docked</option></select></label>
+    </div></details>
+    <details className="settings-disclosure"><summary>Agentic search<ChevronDown aria-hidden="true" /></summary><div className="settings-disclosure-content">
+      <label className="settings-row">State<select aria-label="Agentic search preview" value={debug.agent} onChange={event => update({ agent: event.target.value as WorkspaceDebug["agent"], status: "live" })}>
+        {[["live", "Live"], ["thinking", "Preparing search"], ["waiting", "Waiting for response"], ["tool", "Using a tool"], ["scenes", "Scene results"], ["answer", "Text answer"], ["error", "Error"]].map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select></label>
+      <p className="settings-agent-note">Previews use saved scenes and make no API requests.</p>
+      <dl className="settings-diagnostics"><div><dt>Live state</dt><dd>{agentState?.phase || "idle"}</dd></div>
+        {agentState?.activity && <div><dt>Activity</dt><dd>{agentState.activity.label}</dd></div>}
+        <div><dt>Model</dt><dd>{agentState?.result?.diagnostics?.model || "gpt-6-luna"}</dd></div><div><dt>Reasoning</dt><dd>none</dd></div></dl>
+      {videoId && <AgentRequestHistory videoId={videoId} compact refreshKey={`${agentState?.phase}:${agentState?.result?.diagnostics?.request_id || ""}`} />}
     </div></details>
     <details className="settings-disclosure"><summary>Accent color<ChevronDown aria-hidden="true" /></summary><div className="settings-disclosure-content">
       <label className="settings-row">Color<input aria-label="Temporary accent color" type="color" value={debug.color || accent.color} onChange={event => update({ color: event.target.value })} /></label>

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { AlertCircle, Film } from "lucide-react"
+import { BorderBeam } from "border-beam"
 import { AppSidebar } from "@/components/app-sidebar"
 import { SiteHeader } from "@/components/site-header"
 import { SceneBrowser } from "@/components/scene-browser"
@@ -14,7 +15,9 @@ import { AnalyticsBoundary } from "@/components/analytics-boundary"
 import { DEFAULT_DEBUG, previewProcessing, WorkspaceSettings } from "@/components/workspace-settings"
 import { applyProjectAccent } from "@/lib/project-accent"
 import { useProjectAccent } from "@/hooks/use-project-accent"
+import { useReducedMotion } from "@/hooks/use-reduced-motion"
 import { useSceneSearch } from "@/hooks/use-scene-search"
+import { useAgentSearch, type AgentEvent, type AgentState } from "@/hooks/use-agent-search"
 import { useProcessingStatus } from "@/hooks/use-processing-status"
 import { uploadVideoFile, type UploadProgress } from "@/lib/upload-video"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -39,6 +42,7 @@ function initialPreferences(): Preferences {
 
 export default function App() {
   const [preferences, setPreferences] = useState(initialPreferences)
+  const reducedMotion = useReducedMotion()
   const [view, setView] = useState("explorer")
   const [panel, setPanel] = useState<WorkspacePanel>("")
   const [playbackTime, setPlaybackTime] = useState(0)
@@ -68,11 +72,27 @@ export default function App() {
   const serial = useRef(0)
   const currentId = useRef("")
   const dataProject = useRef("")
+  const agentSearch = useAgentSearch(videoId)
+  const questionContext = useRef<{ sceneId: string | null; time: number } | null>(null)
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", preferences.theme === "dark")
+    document.querySelector('meta[name="color-scheme"]')?.setAttribute("content", preferences.theme)
     try { localStorage.setItem("video-context-studio", JSON.stringify(preferences)) } catch { /* Session preferences remain available. */ }
   }, [preferences])
+  useEffect(() => {
+    const syncTheme = (event: StorageEvent) => {
+      if (event.key !== "video-context-studio") return
+      try {
+        const saved = JSON.parse(event.newValue || "{}")
+        if (saved.theme === "light" || saved.theme === "dark") {
+          setPreferences(previous => previous.theme === saved.theme ? previous : { ...previous, theme: saved.theme })
+        }
+      } catch { /* Ignore malformed preferences from another tab. */ }
+    }
+    window.addEventListener("storage", syncTheme)
+    return () => window.removeEventListener("storage", syncTheme)
+  }, [])
   useEffect(() => {
     const controller = new AbortController()
     readJson<{ videos: Video[] }>("/api/videos", controller.signal).then(data => {
@@ -104,6 +124,7 @@ export default function App() {
     dataProject.current = video.video_id
     setLoading(switching || !scenes.length); setError("")
     if (switching) {
+      questionContext.current = null
       setLoadedProjectId(""); setScenes([]); setSeekRequest(null); setRegistry({ characters: [] }); currentId.current = ""
       setQuery(""); setCharacters([]); setScope("all"); setMode("video"); setLoopSceneId(null); setActiveId(""); setPlaybackTime(0); setPanel(""); setView("explorer")
     }
@@ -147,7 +168,7 @@ export default function App() {
     if (!signal.aborted) setVideos(previous => previous.map(item => item.video_id === id ? { ...item, accent_theme: data.accent_theme } : item))
   }, [])
   const accent = useProjectAccent(video, scenes, !loading && loadedProjectId === videoId, saveAccent)
-  useEffect(() => { applyProjectAccent(debug.color || accent.color) }, [debug.color, accent.color, videoId])
+  useEffect(() => { applyProjectAccent(debug.color || accent.color, preferences.theme === "light") }, [debug.color, accent.color, videoId, preferences.theme])
   const updateProcessing = useCallback((id: string, processing: ProcessingStatus, incoming?: Video) => {
     setVideos(previous => previous.map(item => item.video_id === id ? { ...item, processing,
       has_analysis: incoming?.has_analysis ?? item.has_analysis, has_characters: incoming?.has_characters ?? item.has_characters,
@@ -165,9 +186,32 @@ export default function App() {
   const scenesById = useMemo(() => new Map(scenes.map(scene => [scene.source.scene_id, scene])), [scenes])
   const scene = scenesById.get(activeId) || scenes[0]
   const references = useMemo(() => new Map(registry.characters.map(item => [item.character_id, item.reference_path])), [registry])
-  const { filtered, counts, appliedQuery, appliedFilters, pending: searchPending } = useSceneSearch(scenes, query, characters, scope)
+  const agent: AgentState = useMemo(() => {
+    if (debug.agent === "live") return agentSearch.state
+    const ids = scenes.slice(0, 3).map(s => s.source.scene_id)
+    const previewEvents: AgentEvent[] = [
+      { phase: "preparing", label: "Reading saved evidence", seconds: 0 },
+      { phase: "waiting", label: "Waiting for response", seconds: .2, round: 1 },
+      { phase: "tool", label: "Reading scene context", seconds: 1.4, tool: "get_segment_context", call_id: "preview_call", arguments: { scene_id: ids[0] || "scene_0001", neighbors: 1 } },
+    ]
+    if (debug.agent === "thinking") return { phase: "thinking", preview: true, activity: previewEvents[0], events: previewEvents.slice(0, 1) }
+    if (debug.agent === "tool") return { phase: "thinking", preview: true, activity: previewEvents[2], events: previewEvents }
+    previewEvents.push({ phase: "tool_result", label: "Read 2 scenes", seconds: 1.5, tool: "get_segment_context", call_id: "preview_call", scene_count: 2, characters: 2400 },
+      { phase: "waiting", label: "Waiting for response", seconds: 1.6, round: 2 })
+    if (debug.agent === "waiting") return { phase: "thinking", preview: true, activity: previewEvents[4], events: previewEvents }
+    if (debug.agent === "error") return { phase: "error", error: "Search could not finish. Try a narrower question.", preview: true }
+    return { phase: debug.agent, preview: true, events: previewEvents, result: { kind: debug.agent, scene_ids: ids,
+      text: debug.agent === "scenes" ? "These scenes match the room in the current scene." : `The saved evidence places the event in ${ids[0] || "the current scene"}. ${ids[1] ? `The next appearance is ${ids[1]}.` : ""} These references open the original moments in your video.` } }
+  }, [debug.agent, agentSearch.state, scenes])
+  const agentCandidates = useMemo(() => {
+    if (agent.phase !== "scenes" || !agent.result) return scenes
+    const ids = new Set(agent.result.scene_ids)
+    return scenes.filter(s => ids.has(s.source.scene_id))
+  }, [scenes, agent.phase, agent.result])
+  const { filtered, counts, appliedQuery, appliedFilters: localFilters, pending: searchPending } = useSceneSearch(agentCandidates, agent.result ? "" : query, characters, scope)
+  const appliedFilters = localFilters || agent.phase === "scenes"
   const statusPreview = useMemo(() => previewProcessing(debug), [debug])
-  const hasFilters = Boolean(query.trim() || characters.length || scope !== "all")
+  const hasFilters = Boolean(query.trim() || characters.length || scope !== "all" || agent.result)
   const selectScene = useCallback((item: Scene) => {
     if (loopSceneId && loopSceneId !== item.source.scene_id) setLoopSceneId(null)
     currentId.current = item.source.scene_id; setActiveId(item.source.scene_id)
@@ -186,9 +230,25 @@ export default function App() {
     const current = sceneAtTime(scenes, time)
     if (current && current.source.scene_id !== currentId.current) { currentId.current = current.source.scene_id; setActiveId(current.source.scene_id) }
   }, [scenes])
-  const resetFilters = useCallback(() => { setQuery(""); setCharacters([]); setScope("all"); setDebug(previous => previous.hideTimeline ? { ...previous, hideTimeline: false } : previous) }, [])
+  const resetFilters = useCallback(() => { agentSearch.clear(); questionContext.current = null; setQuery(""); setCharacters([]); setScope("all"); setDebug(previous => ({ ...previous, hideTimeline: false, agent: "live" })) }, [agentSearch.clear])
   const revealTimeline = useCallback(() => setDebug(previous => previous.hideTimeline ? { ...previous, hideTimeline: false } : previous), [])
-  const changeQuery = useCallback((value: string) => { setQuery(value); if (value.trim()) revealTimeline() }, [revealTimeline])
+  const changeQuery = useCallback((value: string) => {
+    if (!query.trim() || agent.result) questionContext.current = { sceneId: currentId.current || null, time: media.current?.currentTime ?? playbackTime }
+    agentSearch.clear(); setDebug(previous => previous.agent === "live" ? previous : { ...previous, agent: "live" })
+    if (!value.trim()) questionContext.current = null
+    setQuery(value); if (value.trim()) revealTimeline()
+  }, [query, agent.result, agentSearch.clear, revealTimeline, playbackTime])
+  const sendAgent = useCallback(() => {
+    if (!query.trim() || loading || processingBusy || switchingProject || debug.agent !== "live") return
+    const context = questionContext.current || { sceneId: currentId.current || null, time: media.current?.currentTime ?? playbackTime }
+    setCharacters([]); setScope("all"); setPanel(""); setView("explorer"); revealTimeline(); media.current?.pause()
+    void agentSearch.send(query, context.sceneId, context.time)
+  }, [query, loading, processingBusy, switchingProject, debug.agent, playbackTime, revealTimeline, agentSearch.send])
+  const goToAgentScene = useCallback((id: string) => {
+    const target = scenesById.get(id)
+    if (!target) return
+    setCharacters([]); setScope("all"); setPanel(""); setView("explorer"); revealTimeline(); selectScene(target)
+  }, [scenesById, revealTimeline, selectScene])
   const hideTimeline = useCallback(() => { setDebug(previous => ({ ...previous, hideTimeline: true })); search.current?.focus({ preventScroll: true }) }, [])
   const filterCharacter = useCallback((id: string) => { revealTimeline(); setCharacters(id ? [id] : []); setScope("all"); setPanel(current => current === "characters" ? current : ""); setView("explorer") }, [revealTimeline])
   const faceSelected = useCallback((face: Face) => filterCharacter(face.character_id || "unknown"), [filterCharacter])
@@ -221,8 +281,22 @@ export default function App() {
     return () => { document.removeEventListener("keydown", keyboard); motion.removeEventListener("change", respectMotion) }
   }, [closePanel])
 
-  return <TooltipProvider><div className="video-studio" data-panel-open={Boolean(panel)} data-preparing={preparing} data-status-position={debug.position} data-reduced-motion={debug.reducedMotion} data-switching={switchingProject} data-timeline-hidden={debug.hideTimeline} data-video-blur={debug.blurVideo === null ? "auto" : debug.blurVideo ? "on" : "off"}>
+  const showAgentBeam = agent.phase === "thinking" && debug.beam.enabled && !debug.reducedMotion && !reducedMotion
+  return <TooltipProvider><div className="studio-shell" data-timeline-hidden={debug.hideTimeline}>
+    {showAgentBeam && <BorderBeam className="video-agent-beam-outer" size="pulse-outside" brightness={1.9} glowSize={1.4} aria-hidden="true"
+      style={{ position: "absolute", inset: "var(--canvas-border) var(--canvas-border) calc(var(--footer-height) + var(--canvas-border))", zIndex: 0, pointerEvents: "none", borderRadius: "calc(var(--radius-shell) - var(--canvas-border))" }}
+      css={`[data-beam="{id}"].video-agent-beam-outer::before, [data-beam="{id}"].video-agent-beam-outer [data-beam-bloom] { transform: none; }`}>
+      <div className="video-agent-beam-shape" />
+    </BorderBeam>}
+    <div className="video-studio" data-panel-open={Boolean(panel)} data-preparing={preparing} data-status-position={debug.position} data-reduced-motion={debug.reducedMotion} data-switching={switchingProject} data-timeline-hidden={debug.hideTimeline} data-video-blur={debug.blurVideo === null ? "auto" : debug.blurVideo ? "on" : "off"}>
     <main className="canvas-frame" aria-label="Video analysis canvas">
+      {showAgentBeam &&
+        <BorderBeam className="video-agent-beam" size="pulse-inner" brightness={2.1} saturation={1.5} glowSize={1.4} aria-hidden="true"
+          style={{ position: "absolute", inset: 0, zIndex: 6, pointerEvents: "none", borderRadius: "inherit" }}
+          css={`[data-beam="{id}"].video-agent-beam { --pulse-glow-sx: 4; --pulse-glow-sy: 4; --beam-inner-opacity: 1.8; }
+            [data-beam="{id}"].video-agent-beam::after { padding: 2px; }`}>
+          <div className="video-agent-beam-shape" />
+        </BorderBeam>}
       {preparing && video ? <AmbientVideo key={video.video_id} video={video} playbackHost={previewPlaybackHost} /> : loading || (video && loadedProjectId !== videoId && !error) ? <Skeleton className="canvas-loading" /> : video && scene ? <VideoPlayer key={videoId} video={video} scenes={scenes} timelineScenes={filtered} loopSceneId={loopSceneId} scene={scene}
         mode={(view === "explorer" && !panel && !processingBusy) || view === "settings" ? mode : "inactive"} autoplay={preferences.autoplay} fit={false}
         seekRequest={seekRequest} onMode={setMode} onTime={updateTime} onFace={faceSelected}
@@ -230,20 +304,21 @@ export default function App() {
         : <Empty className="canvas-empty"><EmptyHeader><EmptyMedia variant="icon"><Film /></EmptyMedia><EmptyTitle>A little context changes everything.</EmptyTitle><EmptyDescription>Open the project picker to add a video or find your next moment.</EmptyDescription></EmptyHeader></Empty>}
       {scene && !switchingProject && video?.has_analysis !== false && <SceneInfo key={`context-${videoId}`} scene={scene} query={appliedQuery} videoId={videoId} references={references} onCharacter={filterCharacter} onSearch={searchContextWord} showRawJson={debug.showRawJson} />}
       {error && <Alert variant="destructive" className="canvas-error"><AlertCircle /><AlertTitle>Could not load analysis</AlertTitle><AlertDescription>{error}</AlertDescription></Alert>}
-      {view === "settings" && <WorkspaceSettings debug={debug} onChange={setDebug} onReset={() => setDebug(DEFAULT_DEBUG)} accent={accent} frames={loadedProjectId === videoId ? scenes.length : 0} loading={loading} job={video?.processing} onPlaybackHost={setPreviewPlaybackHost} preparing={preparing} />}
+      {view === "settings" && <WorkspaceSettings whiteMode={preferences.theme === "light"} onWhiteModeChange={enabled => setPreferences(previous => ({ ...previous, theme: enabled ? "light" : "dark" }))} videoId={videoId} debug={debug} onChange={setDebug} onReset={() => setDebug(DEFAULT_DEBUG)} accent={accent} frames={loadedProjectId === videoId ? scenes.length : 0} loading={loading} job={video?.processing} onPlaybackHost={setPreviewPlaybackHost} preparing={preparing} agentState={agentSearch.state} />}
     </main>
     <WorkspaceDock panel={panel} onClose={closePanel} joined={!debug.hideTimeline && !preparing && debug.position !== "center"} header={<SiteHeader videos={videos} videoId={videoId} onVideo={selectProject} onUpload={uploadVideo} onRename={renameProject} onResume={resumeProcessing} loading={switchingProject} preview={statusPreview} reducedMotion={debug.reducedMotion} onActivityChange={setProcessingBusy}
         search={{ query, onQuery: changeQuery, searchRef: search, resultCount: filtered.length, totalCount: scenes.length, filtered: hasFilters,
           navigation: <AppSidebar view={view} panel={panel} characters={characters} onView={changeView} onPanel={openPanel} />,
           pending: searchPending, onReset: resetFilters, disabled: loading || !scene, controlsVisible: Boolean(hasFrames && !preparing && !loading && scene), panelOpen: Boolean(panel),
           onPlayHost: setPlayHost, onActionsHost: setActionsHost, characterCount: characters.length, beam: debug.beam,
-          timelineVisible: !debug.hideTimeline && hasFrames && !loading && Boolean(scene), onHideTimeline: hideTimeline }} />} timeline={!loading && hasFrames && scenes.length > 0 && (!debug.hideTimeline || panel === "characters") && <SceneTimeline active={!panel || panel === "characters"} key={`timeline-${videoId}`} scenes={filtered} total={scenes.length} searchActive={Boolean(appliedQuery.trim())} scene={scene} time={playbackTime} videoId={videoId} loopSceneId={loopSceneId} onSelect={selectScene} onLoop={loopScene} onSeek={seekTo} onReset={resetFilters} player={media} />}>
+          timelineVisible: !debug.hideTimeline && hasFrames && !loading && Boolean(scene), onHideTimeline: hideTimeline,
+          agent, onSend: sendAgent, onDismissAgent: resetFilters, agentScenes: scenesById, onAgentScene: goToAgentScene }} />} timeline={!loading && hasFrames && scenes.length > 0 && (!debug.hideTimeline || panel === "characters") && <SceneTimeline active={!panel || panel === "characters"} key={`timeline-${videoId}`} scenes={filtered} total={scenes.length} searchActive={Boolean(appliedQuery.trim()) || agent.phase === "scenes"} scene={scene} time={playbackTime} videoId={videoId} loopSceneId={loopSceneId} onSelect={selectScene} onLoop={loopScene} onSeek={seekTo} onReset={resetFilters} player={media} />}>
       {activePanel => activePanel === "scenes" ? <SceneBrowser scenes={filtered} total={scenes.length} videoId={videoId} activeId={scene?.source.scene_id || ""} loading={loading}
-        searchActive={Boolean(appliedQuery.trim())} characters={characters} scope={scope} counts={counts} pending={searchPending}
+        searchActive={Boolean(appliedQuery.trim()) || agent.phase === "scenes"} characters={characters} scope={scope} counts={counts} pending={searchPending}
         onScope={value => { revealTimeline(); setScope(value) }} onCharacter={filterCharacter} onSelect={selectScene} onReset={resetFilters} />
         : activePanel === "characters" ? <CharacterWeb scenes={scenes} videoId={videoId} references={references} selected={characters} onCharacter={filterCharacter} />
         : <div className="dock-analytics @container/main"><div className="analysis-heading"><h1>Analysis overview</h1></div>
-          <AnalyticsBoundary key={videoId}><AnalysisOverview scenes={scenes} videoId={videoId} references={references} onCharacter={filterCharacter} /></AnalyticsBoundary></div>}
+          <AnalyticsBoundary key={videoId}><AnalysisOverview scenes={scenes} videoId={videoId} historyRevision={agentSearch.historyRevision} /></AnalyticsBoundary></div>}
     </WorkspaceDock>
-  </div></TooltipProvider>
+  </div></div></TooltipProvider>
 }
