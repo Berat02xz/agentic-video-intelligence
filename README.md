@@ -6,7 +6,7 @@ This research project is being developed as a diploma thesis. Users will be able
 
 ## Project status
 
-The local preprocessing pipeline, structured frame analysis, and React dashboard are implemented. Preprocessing registers videos, detects cuts, extracts frames/audio, matches anonymous characters locally, and transcribes speech. The `process/` stage analyzes labeled, optimized frames with GPT-6 Luna through immediate requests or the Batch API. Character descriptions include appearance, visible actions, expressions, and cautious emotion interpretations. The `postprocess/` dashboard uploads videos, runs explicitly selected stages with live progress, and browses saved scenes, transcripts, character evidence, and analysis statistics. Database storage, embeddings, retrieval, and MCP integration remain planned; the architecture and roadmap below describe that broader target.
+The local preprocessing pipeline, structured frame analysis, and React dashboard are implemented. Preprocessing registers videos, detects cuts, extracts frames/audio, matches anonymous characters locally, and transcribes speech. The `process/` stage analyzes labeled, optimized frames with GPT-6 Luna. The CLI can submit **Batch** jobs, run **immediate Standard** Responses requests, or use **immediate Flex** (`service_tier: flex`) for half of Standard pricing. The `postprocess/` dashboard uploads videos through its local server, runs explicitly selected stages with live progress, and browses saved scenes, transcripts, character evidence, and analysis statistics. **Send to API** uses Standard by default; **Admin** can choose Flex for that run. Database-backed jobs, embedding indexes, semantic retrieval APIs, MCP tools, chat agents, PostgreSQL/pgvector, and a formal evaluation benchmark are **not** implemented yet; the architecture and roadmap below describe that broader target.
 
 ## Quick start: open the website
 
@@ -134,10 +134,13 @@ Store segment text and embeddings alongside keyword-searchable content and times
 
 Support two modes using the same validated result schema:
 
-| Mode | Behavior | Intended use |
-| --- | --- | --- |
-| Immediate | Process requests sequentially and save each result immediately | Development and small videos |
-| Batch | Submit an asynchronous batch, persist its ID, and import results when available | Larger, cost-sensitive ingestion jobs |
+| Mode | Where | Behavior | Intended use |
+| --- | --- | --- | --- |
+| Standard (immediate) | Dashboard **Send to API**, CLI `--mode immediate` | Synchronous Responses requests, default SDK timeout | Interactive runs and the dashboard default |
+| Flex (immediate) | Dashboard **Admin → API processing**, CLI `--mode immediate --service-tier flex` | Same schema with `service_tier: flex`; Batch-rate tokens, slower responses, 15-minute client timeout, exponential backoff on Flex capacity `429` errors (not charged) | Cost-sensitive dashboard or CLI runs that can wait |
+| Batch | CLI only (`--mode batch` / `collect`) | Asynchronous OpenAI Batch jobs; half of Standard token rates | Larger offline ingestion |
+
+Flex is documented in [OpenAI’s Flex processing guide](https://developers.openai.com/api/docs/guides/flex-processing). For supported models such as **gpt-6-luna**, Flex token prices match Batch (50% of Standard).
 
 OpenAI's Batch API currently offers a 50% discount compared with synchronous requests and a 24-hour processing window for supported requests. Batch outputs must be matched by `custom_id`, because output order can differ from input order. See the [official Batch API documentation](https://developers.openai.com/api/docs/guides/batch).
 
@@ -316,7 +319,7 @@ No OpenAI API key is needed for preprocessing. Speech recognition runs locally u
 .\.venv\Scripts\python.exe -m preprocessing.process_video "D:\Videos\example.mp4"
 ```
 
-This command copies the video into local storage. It is the registration step that the future upload API will reuse; there is no web upload endpoint yet.
+This command copies the video into local storage. It is the same registration step the dashboard upload flow uses: `POST /api/videos` on the local `postprocess.serve` server also saves a video into `data/<video_id>/` for browser uploads.
 
 The default transcription settings are the multilingual `small` model, CPU execution, INT8 computation, automatic language detection, and VAD enabled at a speech threshold of `0.35`. For a quicker first check, use `--model tiny`. English-only models such as `tiny.en` are optional; use multilingual models for Macedonian, Albanian, or other languages.
 
@@ -520,6 +523,9 @@ Run from the repository root. The original video's contents identify its existin
 # Submit the remaining frames using the cheaper asynchronous Batch API.
 .\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --mode batch
 
+# Flex immediate requests from the CLI (dashboard choice is in Admin → API processing).
+.\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --mode immediate --service-tier flex
+
 # Check the saved Batch jobs and import available terminal results.
 .\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --mode collect
 ```
@@ -604,6 +610,7 @@ Defaults are `gpt-6-luna`, reasoning `none`, a 768-pixel longest edge, JPEG qual
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `--mode` | `batch` | Submit/check Batch jobs, analyze immediately, or collect saved jobs |
+| `--service-tier` | `standard` | For `--mode immediate` only: `standard` or `flex` (Flex rejects Batch/collect) |
 | `--model` | `.env` value or `gpt-6-luna` | Select a model supporting this request contract |
 | `--reasoning` | `none` | Set effort explicitly instead of Luna's medium default |
 | `--max-edge` | `768` | Longest edge of the API image |
@@ -624,7 +631,7 @@ Schema/prompt version 2 adds character observations. Earlier paid results remain
 
 Batch creation disables automatic retries and records a submission marker before sending. If a connection fails after submission, the next run searches existing jobs by that marker. If acceptance cannot be confirmed, it stops to avoid a duplicate charge. To recover manually, check the OpenAI Batch dashboard: set the matching job's `batch_id` in `analysis/manifest.json` if it exists, or set its `status` back to `prepared` only after confirming no job was accepted. Keep the `submission_id` and input file references intact.
 
-Cost estimates use GPT-6 Luna rates verified on October 12, 2026: standard input $0.10, cached input $0.01, cache writes $0.125, and output $0.50 per million tokens; Batch is half the standard rates. Reasoning tokens are already included in reported output usage. The summary totals recorded attempts for the currently selected request IDs, including known usage from failed responses. Older configurations remain on disk but are excluded from that snapshot. Missing usage or another model's rates are marked as unpriced. Estimates exclude regional premiums, uncertain/lost responses, and later embedding charges; use the billing dashboard for actual totals. See [Luna pricing](https://developers.openai.com/api/docs/models/gpt-6-luna).
+Cost estimates use GPT-6 Luna Standard rates verified on November 19, 2026: input $0.10, cached input $0.01, cache writes $0.125, and output $0.50 per million tokens. Recorded attempts with mode `batch` or `flex` are estimated at half those Standard rates. Reasoning tokens are already included in reported output usage. The summary totals recorded attempts for the currently selected request IDs, including known usage from failed responses. Older configurations remain on disk but are excluded from that snapshot. Missing usage or another model's rates are marked as unpriced. Estimates exclude regional premiums, uncertain/lost responses, and later embedding charges; use the billing dashboard for actual totals. See [Luna pricing](https://developers.openai.com/api/docs/models/gpt-6-luna).
 
 Exit codes: `0` for a successful dry run, completed analysis, or pending submission; `2` for a snapshot containing failed/refused frames; `1` for a fatal error; `130` for interruption.
 

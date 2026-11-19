@@ -19,8 +19,8 @@ from preprocessing.storage import file_hash, load_json, save_json
 
 from .images import optimize_frame
 from .openai_client import (
-    Settings, TERMINAL_BATCH_STATES, api_error, create_client, estimate_cost,
-    interpret_response, request_body, submit_batch, write_batch_files,
+    Settings, TERMINAL_BATCH_STATES, api_error, create_client, create_response, estimate_cost,
+    interpret_response, request_body, resource_unavailable, submit_batch, write_batch_files,
 )
 from .schema import PROMPT, PROMPT_VERSION, SCHEMA_VERSION, parse_analysis, response_format, validate_character_links
 
@@ -257,19 +257,25 @@ def publish_results(folder: Path, items: list[dict], pending_ids: set | None = N
     return summary
 
 
-def run_immediate(client, items: list[dict], folder: Path, settings: Settings) -> None:
-    """Process sequentially for straightforward debugging and bounded memory usage."""
+def run_immediate(client, items: list[dict], folder: Path, settings: Settings, *, service_tier: str = "standard") -> None:
+    """Process sequentially. Flex keeps the same schema and adds capacity retries."""
+    mode = "flex" if service_tier == "flex" else "immediate"
     for index, item in enumerate(items, start=1):
-        LOGGER.info("Analyzing frame %d/%d: %s", index, len(items), item["source"]["scene_id"])
+        LOGGER.info("Analyzing frame %d/%d (%s): %s", index, len(items), mode, item["source"]["scene_id"])
         try:
-            body = client.responses.create(**request_body(item, folder, settings)).model_dump(mode="json")
+            body = create_response(client, item, folder, settings, service_tier).model_dump(mode="json")
         except OpenAIError as exception:
             error, fatal = api_error(exception)
-            save_result(folder, item, settings, "immediate", error=error)
+            save_result(folder, item, settings, mode, error=error)
+            if service_tier == "flex" and resource_unavailable(exception):
+                raise RuntimeError(
+                    "Flex processing is temporarily unavailable after retries. "
+                    "Rerun to retry this frame, or choose Standard."
+                ) from None
             if fatal:
                 raise RuntimeError(error) from None
         else:
-            save_result(folder, item, settings, "immediate", body=body)
+            save_result(folder, item, settings, mode, body=body)
 
 
 def collect_batches(client, manifest: dict, folder: Path, persist) -> None:
@@ -326,11 +332,15 @@ def collect_batches(client, manifest: dict, folder: Path, persist) -> None:
 def analyze_frames(
     source: Path, *, data_dir: Path = PROJECT_ROOT / "data", settings: Settings = Settings(),
     mode: str = "batch", limit: int | None = None, dry_run: bool = False, force: bool = False,
-    client=None,
+    service_tier: str = "standard", client=None,
 ) -> dict:
     """Prepare, submit, or collect a video's analysis; never wait overnight in the CLI."""
     if mode not in {"batch", "immediate", "collect"}:
         raise ValueError("Mode must be batch, immediate, or collect.")
+    if service_tier not in {"standard", "flex"}:
+        raise ValueError("Service tier must be standard or flex.")
+    if service_tier == "flex" and mode != "immediate":
+        raise ValueError("Flex processing applies only to immediate analysis. Use --mode immediate --service-tier flex.")
     if mode == "collect" and (dry_run or force or limit is not None):
         raise ValueError("Collect uses the saved job settings; omit dry-run, force, and limit.")
     folder = resolve_video_folder(Path(source), Path(data_dir))
@@ -388,7 +398,7 @@ def analyze_frames(
                         owns_client = True
                     if mode == "immediate":
                         try:
-                            run_immediate(client, pending, folder, settings)
+                            run_immediate(client, pending, folder, settings, service_tier=service_tier)
                         finally:
                             publish_results(folder, items)
                     else:
@@ -420,6 +430,8 @@ def main() -> int:
     parser.add_argument("source", type=Path, help="Original video path or data/<video_id> directory")
     parser.add_argument("--data-dir", type=Path, default=PROJECT_ROOT / "data")
     parser.add_argument("--mode", choices=["batch", "immediate", "collect"], default="batch")
+    parser.add_argument("--service-tier", choices=["standard", "flex"], default="standard",
+                        help="Immediate Responses tier. Flex is half of Standard and slower. Batch ignores it and rejects flex.")
     parser.add_argument("--model", default=os.environ.get("OPENAI_MODEL", "gpt-6-luna"))
     parser.add_argument("--reasoning", choices=["none", "low", "medium", "high", "xhigh", "max"], default="none")
     parser.add_argument("--max-edge", type=int, default=768)
@@ -443,6 +455,7 @@ def main() -> int:
                               jpeg_quality=args.jpeg_quality, detail=args.detail,
                               max_output_tokens=args.max_output_tokens),
             mode=args.mode, limit=args.limit, dry_run=args.dry_run, force=args.force,
+            service_tier=args.service_tier,
         )
     except KeyboardInterrupt:
         LOGGER.error("Interrupted. Rerun the same command to resume saved work.")

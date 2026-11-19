@@ -26,7 +26,7 @@ export const AppSidebar = memo(function AppSidebar({ videoId, references, view, 
         </Popover.Content></Popover.Portal>
       </Popover.Root>
       <Tooltip><TooltipTrigger asChild><Button variant="ghost" className="canvas-tool" data-active={view === "overview"} aria-label="Analysis overview" aria-pressed={view === "overview"} onClick={() => onView(view === "overview" ? "explorer" : "overview")}><BarChart3 /></Button></TooltipTrigger><TooltipContent side="right">Analysis overview</TooltipContent></Tooltip>
-      <Tooltip><TooltipTrigger asChild><Button variant="ghost" className="canvas-tool" data-active={view === "settings"} aria-label="Settings" aria-pressed={view === "settings"} onClick={() => onView(view === "settings" ? "explorer" : "settings")}><Settings2 /></Button></TooltipTrigger><TooltipContent side="right">Settings</TooltipContent></Tooltip>
+      <Tooltip><TooltipTrigger asChild><Button variant="ghost" className="canvas-tool" data-active={view === "settings"} aria-label="Admin" aria-pressed={view === "settings"} onClick={() => onView(view === "settings" ? "explorer" : "settings")}><Settings2 /></Button></TooltipTrigger><TooltipContent side="right">Admin</TooltipContent></Tooltip>
     </nav>
   </aside>
 })

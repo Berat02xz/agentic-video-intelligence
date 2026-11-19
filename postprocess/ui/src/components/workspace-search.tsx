@@ -17,13 +17,21 @@ export interface WorkspaceSearchProps {
   onTimeHost: (node: HTMLDivElement | null) => void
   onActionsHost: (node: HTMLDivElement | null) => void
   characterCount?: number; pending?: boolean; controlsVisible?: boolean; reducedMotion?: boolean
-  beam?: BeamSettings
+  beam?: BeamSettings; searchPreview?: "idle" | "searching" | "results" | "empty" | null
 }
 interface Props extends WorkspaceSearchProps { projectPicker: ReactNode; activity?: WorkspaceActivity | null }
 
 /** One persistent dock: project disclosure above, search or processing in the same capsule. */
 export const WorkspaceSearch = memo(function WorkspaceSearch({ query, onQuery, searchRef, resultCount, totalCount, filtered, onReset, disabled,
-  onPlayHost, onTimeHost, onActionsHost, characterCount = 0, pending = false, controlsVisible = true, reducedMotion = false, beam = DEFAULT_BEAM, projectPicker, activity }: Props) {
+  onPlayHost, onTimeHost, onActionsHost, characterCount = 0, pending = false, controlsVisible = true, reducedMotion = false, beam = DEFAULT_BEAM, searchPreview = null, projectPicker, activity }: Props) {
+  const previewingSearch = searchPreview === "idle" || searchPreview === "searching" || searchPreview === "results" || searchPreview === "empty"
+  const shownQuery = !previewingSearch ? query : searchPreview === "results" ? "desert" : searchPreview === "empty" ? "nomatch" : ""
+  const shownPending = previewingSearch ? searchPreview === "searching" : pending
+  const shownFiltered = previewingSearch ? searchPreview === "results" || searchPreview === "empty" : filtered
+  const shownTotal = previewingSearch ? Math.max(totalCount, 1) : totalCount
+  const shownCount = !previewingSearch ? resultCount : searchPreview === "results" ? Math.min(2, shownTotal) : 0
+  const shownCharacters = previewingSearch ? 0 : characterCount
+  const shownDisabled = previewingSearch ? false : disabled
   const [focused, setFocused] = useState(false)
   const reduced = useReducedMotion() || reducedMotion
   const beamActive = beam.enabled && !reduced && (beam.activation === "always" || Boolean(activity?.running) || (!disabled && (focused || Boolean(query) || pending)))
@@ -39,7 +47,7 @@ export const WorkspaceSearch = memo(function WorkspaceSearch({ query, onQuery, s
         style={{ "--project-beam-brightness": beam.brightness, "--project-beam-saturation": beam.saturation } as CSSProperties}
         strength={beam.strength} brightness={beam.brightness} saturation={beam.saturation} glowSize={beam.glowSize}
         active={beamActive} duration={beam.duration}>
-        <div className="workspace-search" role={activity ? "group" : "search"} aria-label={activity ? "Project processing status" : "Search saved video context"} aria-busy={activity?.running || (!activity && pending)}>
+        <div className="workspace-search" role={activity ? "group" : "search"} aria-label={activity ? "Project processing status" : "Search saved video context"} aria-busy={activity?.running || (!activity && shownPending)}>
           <div className="search-play" ref={onPlayHost} hidden={Boolean(activity) || !controlsVisible} />
           {activity ? <>
             <ProjectActivity phase={activity.phase} active={activity.running} complete={activity.complete} paused={reduced} />
@@ -52,13 +60,14 @@ export const WorkspaceSearch = memo(function WorkspaceSearch({ query, onQuery, s
             {!activity.running && <Button variant="ghost" size="icon-sm" aria-label="Dismiss processing status" onClick={activity.onDismiss}><X /></Button>}
             <ProjectProgress progress={activity.progress} />
           </> : <>
-            <input ref={searchRef} type="search" value={query} disabled={disabled} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
-              onChange={event => onQuery(event.target.value)} placeholder={disabled ? "Detect scenes to start exploring" : "Search"} aria-label="Search video"
-              onKeyDown={event => { if (event.key === "Escape" && filtered) { event.stopPropagation(); onReset() } }} />
-            {characterCount > 0 && <span className="search-character-filter">{characterCount} {characterCount === 1 ? "character" : "characters"}</span>}
-            <span className="sr-only" role="status">{pending ? "Searching scenes" : filtered ? `${resultCount} of ${totalCount} scenes` : ""}</span>
-            {pending && <LoaderCircle className="search-pending animate-spin" aria-hidden="true" />}
-            {filtered && <>{!pending && <span className="search-result-count">{resultCount} / {totalCount}</span>}<Button variant="ghost" size="icon-sm" aria-label="Clear search and filters" onClick={onReset}><X /></Button></>}
+            <input ref={searchRef} type="search" value={shownQuery} readOnly={previewingSearch} disabled={shownDisabled} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
+              onChange={event => { if (!previewingSearch) onQuery(event.target.value) }} placeholder={shownDisabled ? "Detect scenes to start exploring" : "Search"} aria-label="Search video"
+              onKeyDown={event => { if (event.key === "Escape" && shownFiltered && !previewingSearch) { event.stopPropagation(); onReset() } }} />
+            {shownCharacters > 0 && <span className="search-character-filter">{shownCharacters} {shownCharacters === 1 ? "character" : "characters"}</span>}
+            <span className="sr-only" role="status">{shownPending ? "Searching scenes" : shownFiltered ? `${shownCount} of ${shownTotal} scenes` : ""}</span>
+            {previewingSearch && <span className="project-preview-label">Preview</span>}
+            {shownPending && <LoaderCircle className="search-pending animate-spin" aria-hidden="true" />}
+            {shownFiltered && <>{!shownPending && <span className="search-result-count">{shownCount} / {shownTotal}</span>}<Button variant="ghost" size="icon-sm" aria-label="Clear search and filters" onClick={previewingSearch ? undefined : onReset}><X /></Button></>}
           </>}
         </div>
       </BorderBeam>

@@ -187,9 +187,13 @@ class ProcessingJobs:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-ingestion")
         self.runner = runner or self.run_command
 
-    def start(self, folder: Path, source: Path, stage: str) -> dict:
+    def start(self, folder: Path, source: Path, stage: str, service_tier: str = "standard") -> dict:
         if stage not in STAGES:
             raise ValueError("Choose a valid processing stage.")
+        if service_tier not in {"standard", "flex"}:
+            raise ValueError("Choose Standard or Flex processing.")
+        if stage != "analysis" and service_tier != "standard":
+            raise ValueError("Flex applies only to API analysis.")
         try:
             from filelock import FileLock, Timeout
         except ImportError:
@@ -212,7 +216,8 @@ class ProcessingJobs:
         except Exception:
             lock.release()
             raise
-        state = {"status": "queued", "phase": "queued", "stage": stage, "completed_phases": [], "message": "", "done": None, "total": None}
+        state = {"status": "queued", "phase": "queued", "stage": stage, "service_tier": service_tier,
+                 "completed_phases": [], "message": "", "done": None, "total": None}
         try:
             write_status(folder, state)
             self.executor.submit(self.process, folder, source, state, lock)
@@ -244,8 +249,9 @@ class ProcessingJobs:
             progress.phase("analysis" if stage == "analysis" else "inspection")
             write_status(folder, state)
             if stage == "analysis":
+                tier = state.get("service_tier") if state.get("service_tier") in {"standard", "flex"} else "standard"
                 command = [sys.executable, "-u", "-m", "process.analyze_frames", str(folder),
-                           "--data-dir", str(self.data_dir), "--mode", "immediate"]
+                           "--data-dir", str(self.data_dir), "--mode", "immediate", "--service-tier", tier]
             else:
                 command = [sys.executable, "-u", "-m", "preprocessing.process_video", str(source),
                            "--output-dir", str(self.data_dir), "--stage", stage]

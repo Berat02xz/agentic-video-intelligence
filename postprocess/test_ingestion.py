@@ -108,6 +108,30 @@ class IngestionTests(unittest.TestCase):
                     manager.start(self.folder, self.source, stage)
                     self.assertEqual(len(calls), index + 1)
             self.assertIn("process.analyze_frames", calls[-1])
+            self.assertIn("--service-tier", calls[-1])
+            self.assertEqual(calls[-1][-1], "standard")
+        finally:
+            manager.close()
+
+    def test_analysis_passes_selected_flex_tier_to_cli(self):
+        calls = []
+        manager = ProcessingJobs(self.root, lambda command, folder, progress: calls.append(command) or 0)
+        try:
+            complete_stage(self.folder, "scenes")
+            complete_stage(self.folder, "transcription")
+            complete_stage(self.folder, "faces")
+            manager.start(self.folder, self.source, "analysis", "flex")
+            manager.executor.submit(lambda: None).result(3)
+        finally:
+            manager.close()
+        self.assertIn("--service-tier", calls[-1])
+        self.assertEqual(calls[-1][-1], "flex")
+
+    def test_flex_only_applies_to_analysis(self):
+        manager = ProcessingJobs(self.root, lambda *args: 0)
+        try:
+            with self.assertRaises(ValueError):
+                manager.start(self.folder, self.source, "scenes", "flex")
         finally:
             manager.close()
 

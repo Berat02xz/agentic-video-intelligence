@@ -4,6 +4,7 @@ import base64
 import json
 import logging
 import os
+import random
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -15,6 +16,10 @@ from .schema import PROMPT, SCHEMA_VERSION, parse_analysis, response_format, val
 
 LOGGER = logging.getLogger(__name__)
 TERMINAL_BATCH_STATES = {"completed", "failed", "expired", "cancelled"}
+# Flex is slower than Standard. OpenAI's guide asks for a client timeout of 15 minutes.
+# https://developers.openai.com/api/docs/guides/flex-processing
+FLEX_TIMEOUT_SECONDS = 900.0
+FLEX_ATTEMPTS = 5
 
 
 @dataclass(frozen=True)
@@ -51,7 +56,7 @@ def create_client() -> OpenAI:
     return OpenAI(api_key=key, timeout=90.0, max_retries=2)
 
 
-def request_body(item: dict, folder: Path, settings: Settings) -> dict:
+def request_body(item: dict, folder: Path, settings: Settings, *, service_tier: str = "standard") -> dict:
     """Encode only the optimized image and the scene's timestamped context."""
     encoded = base64.b64encode((folder / item["image"]["path"]).read_bytes()).decode("ascii")
     source = item["source"]
@@ -64,7 +69,9 @@ def request_body(item: dict, folder: Path, settings: Settings) -> dict:
         "face_context": [{key: face[key] for key in ("face_id", "character_id")}
                          for face in source.get("faces", [])],
     }
-    return {
+    if service_tier not in {"standard", "flex"}:
+        raise ValueError("Service tier must be standard or flex.")
+    body = {
         "model": settings.model, "instructions": PROMPT,
         "reasoning": {"effort": settings.reasoning},
         "max_output_tokens": settings.max_output_tokens, "store": False,
@@ -75,6 +82,10 @@ def request_body(item: dict, folder: Path, settings: Settings) -> dict:
              "image_url": f"data:image/jpeg;base64,{encoded}"},
         ]}],
     }
+    # Omit the field for Standard so the project default stays unchanged.
+    if service_tier == "flex":
+        body["service_tier"] = "flex"
+    return body
 
 
 def interpret_response(body: dict, has_dialogue: bool, faces: list[dict] | None = None,
@@ -106,7 +117,11 @@ def interpret_response(body: dict, has_dialogue: bool, faces: list[dict] | None 
 
 
 def estimate_cost(usage: dict, model: str, mode: str) -> float | None:
-    """Estimate USD using Luna rates verified 2026-10-12; other models are unpriced."""
+    """Estimate USD for GPT-6 Luna. Other models stay unpriced.
+
+    Standard rates match the pricing page checked on 2026-11-19. Batch and Flex
+    are half of those rates, including the long-context factors.
+    """
     if model != "gpt-6-luna":
         return None
     details = usage.get("input_tokens_details", {}) or {}
@@ -119,11 +134,68 @@ def estimate_cost(usage: dict, model: str, mode: str) -> float | None:
         (max(0, total - cached - writes) * 0.10 + cached * 0.01 + writes * 0.125) * input_factor
         + (usage.get("output_tokens") or 0) * 0.50 * output_factor
     ) / 1_000_000
-    return round(cost * (0.5 if mode == "batch" else 1), 10)
+    return round(cost * (0.5 if mode in {"batch", "flex"} else 1), 10)
+
+
+def resource_unavailable(error: Exception) -> bool:
+    """True for Flex capacity misses: HTTP 429 with code flex_unavailable or type resource_unavailable.
+
+    The Responses guide calls this a 429 Resource Unavailable error. The request is not charged.
+    Ordinary rate-limit 429s are left to the SDK's own retries.
+    """
+    if not isinstance(error, APIStatusError) or error.status_code != 429:
+        return False
+    codes = {str(getattr(error, "code", "") or ""), str(getattr(error, "type", "") or "")}
+    messages = [str(getattr(error, "message", "") or "")]
+    body = error.body if isinstance(error.body, dict) else {}
+    nested = body.get("error") if isinstance(body.get("error"), dict) else {}
+    for source in (body, nested):
+        codes.add(str(source.get("code") or ""))
+        codes.add(str(source.get("type") or ""))
+        if source.get("message"):
+            messages.append(str(source["message"]))
+    if "flex_unavailable" in codes or "resource_unavailable" in codes:
+        return True
+    return any("resource unavailable" in message.lower() for message in messages)
+
+
+def retry_delay(attempt: int, error: APIStatusError) -> float:
+    """Honor Retry-After when it is a delay in seconds; otherwise exponential backoff with jitter."""
+    raw = None
+    headers = getattr(getattr(error, "response", None), "headers", None)
+    if headers is not None and callable(getattr(headers, "get", None)):
+        raw = headers.get("retry-after")
+    try:
+        hinted = float(raw)
+    except (TypeError, ValueError):
+        hinted = None
+    if hinted is not None and hinted >= 0:
+        return min(hinted, 60.0)
+    return min(60.0, float(2 ** attempt)) * (0.5 + random.random() * 0.5)
+
+
+def create_response(client, item: dict, folder: Path, settings: Settings, service_tier: str = "standard"):
+    """Send one Responses request. Flex uses a 15-minute timeout and retries capacity misses."""
+    payload = request_body(item, folder, settings, service_tier=service_tier)
+    if service_tier != "flex":
+        return client.responses.create(**payload)
+    operation = client.with_options(timeout=FLEX_TIMEOUT_SECONDS).responses.create
+    for attempt in range(FLEX_ATTEMPTS):
+        try:
+            return operation(**payload)
+        except APIStatusError as error:
+            if not resource_unavailable(error) or attempt + 1 == FLEX_ATTEMPTS:
+                raise
+            delay = retry_delay(attempt, error)
+            LOGGER.info("Flex capacity unavailable for %s; retrying in %.1fs (attempt %d of %d)",
+                        item["source"]["scene_id"], delay, attempt + 2, FLEX_ATTEMPTS)
+            time.sleep(delay)
 
 
 def api_error(error: Exception) -> tuple[str, bool]:
     """Avoid SDK exception text, which can contain credentials or request bodies."""
+    if isinstance(error, APIStatusError) and resource_unavailable(error):
+        return "Flex processing is temporarily unavailable. This attempt is not charged.", False
     if isinstance(error, APIStatusError):
         status = error.status_code
         body = error.body if isinstance(error.body, dict) else {}

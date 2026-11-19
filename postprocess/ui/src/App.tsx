@@ -9,7 +9,7 @@ import { VideoPlayer, type SeekRequest } from "@/components/video-player"
 import { AmbientVideo } from "@/components/ambient-video"
 import AnalysisOverview from "@/components/analysis-overview"
 import { AnalyticsBoundary } from "@/components/analytics-boundary"
-import { DEFAULT_DEBUG, previewProcessing, WorkspaceSettings } from "@/components/workspace-settings"
+import { previewProcessing, searchPreviewFor, WorkspaceSettings, type ServiceTier, type StatusPreview } from "@/components/workspace-settings"
 import { applyProjectAccent } from "@/lib/project-accent"
 import { useProjectAccent } from "@/hooks/use-project-accent"
 import { useSceneSearch } from "@/hooks/use-scene-search"
@@ -23,13 +23,14 @@ import { mediaUrl, prepareScenes, readJson, sceneAtTime,
   type AccentTheme, type Face, type ProcessingStatus, type Registry, type Scene, type Snapshot, type Video } from "@/lib/video"
 
 
-type Preferences = { theme: string; autoplay: boolean }
+type Preferences = { theme: string; autoplay: boolean; serviceTier: ServiceTier }
 function initialPreferences(): Preferences {
-  const result = { theme: "dark", autoplay: false }
+  const result: Preferences = { theme: "dark", autoplay: false, serviceTier: "standard" }
   try {
     const saved = JSON.parse(localStorage.getItem("video-context-studio") || "{}")
     if (saved.theme === "light" || saved.theme === "dark") result.theme = saved.theme
     if (typeof saved.autoplay === "boolean") result.autoplay = saved.autoplay
+    if (saved.serviceTier === "flex" || saved.serviceTier === "standard") result.serviceTier = saved.serviceTier
   } catch { /* Keep defaults when storage is unavailable. */ }
   if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) result.autoplay = false
   return result
@@ -45,7 +46,8 @@ export default function App() {
   const [videoId, setVideoId] = useState("")
   const [pendingProjectId, setPendingProjectId] = useState("")
   const [processingBusy, setProcessingBusy] = useState(false)
-  const [debug, setDebug] = useState(DEFAULT_DEBUG)
+  const [statusPreviewState, setStatusPreviewState] = useState<StatusPreview>("live")
+  const [statusPreviewProgress, setStatusPreviewProgress] = useState(.42)
   const [registry, setRegistry] = useState<Registry>({ characters: [] })
   const [scenes, setScenes] = useState<Scene[]>([])
   const [activeId, setActiveId] = useState("")
@@ -61,8 +63,7 @@ export default function App() {
   const [playHost, setPlayHost] = useState<HTMLDivElement | null>(null)
   const [timeHost, setTimeHost] = useState<HTMLDivElement | null>(null)
   const [actionsHost, setActionsHost] = useState<HTMLDivElement | null>(null)
-  const [previewPlaybackHost, setPreviewPlaybackHost] = useState<HTMLDivElement | null>(null)
-  const controlsHosts = useMemo(() => ({ play: playHost, time: timeHost, actions: actionsHost, preview: previewPlaybackHost }), [playHost, timeHost, actionsHost, previewPlaybackHost])
+  const controlsHosts = useMemo(() => ({ play: playHost, time: timeHost, actions: actionsHost }), [playHost, timeHost, actionsHost])
   const search = useRef<HTMLInputElement>(null)
   const media = useRef<HTMLVideoElement>(null)
   const serial = useRef(0)
@@ -93,7 +94,7 @@ export default function App() {
     // Paint the loading orb before replacing scene data, even on cached projects.
     let second = 0
     const first = requestAnimationFrame(() => { second = requestAnimationFrame(() => {
-      setDebug(DEFAULT_DEBUG); setVideoId(pendingProjectId); setPendingProjectId("")
+      setStatusPreviewState("live"); setVideoId(pendingProjectId); setPendingProjectId("")
     }) })
     return () => { cancelAnimationFrame(first); cancelAnimationFrame(second) }
   }, [pendingProjectId])
@@ -127,7 +128,7 @@ export default function App() {
   const uploadVideo = useCallback(async (file: File, onProgress: (progress: UploadProgress) => void) => {
     if (!file.size || file.size > 4 * 1024 ** 3) throw new Error("Choose a non-empty video smaller than 4 GB.")
     const uploaded = await uploadVideoFile(file, onProgress)
-    setDebug(DEFAULT_DEBUG); setPendingProjectId("")
+    setStatusPreviewState("live"); setPendingProjectId("")
     setVideos(previous => [...previous.filter(item => item.video_id !== uploaded.video_id), uploaded]); setVideoId(uploaded.video_id)
   }, [])
   const renameProject = useCallback(async (id: string, projectName: string) => {
@@ -147,7 +148,7 @@ export default function App() {
     if (!signal.aborted) setVideos(previous => previous.map(item => item.video_id === id ? { ...item, accent_theme: data.accent_theme } : item))
   }, [])
   const accent = useProjectAccent(video, scenes, !loading && loadedProjectId === videoId, saveAccent)
-  useEffect(() => { applyProjectAccent(debug.color || accent.color) }, [debug.color, accent.color, videoId])
+  useEffect(() => { applyProjectAccent(accent.color) }, [accent.color, videoId])
   const updateProcessing = useCallback((id: string, processing: ProcessingStatus, incoming?: Video) => {
     setVideos(previous => previous.map(item => item.video_id === id ? { ...item, processing,
       has_analysis: incoming?.has_analysis ?? item.has_analysis, has_characters: incoming?.has_characters ?? item.has_characters,
@@ -155,18 +156,19 @@ export default function App() {
   }, [])
   useProcessingStatus(video, updateProcessing)
   const resumeProcessing = useCallback(async (id: string, stage: string) => {
-    const response = await fetch(`/api/videos/${encodeURIComponent(id)}/process`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ stage }) })
+    const body = stage === "analysis" ? { stage, service_tier: preferences.serviceTier } : { stage }
+    const response = await fetch(`/api/videos/${encodeURIComponent(id)}/process`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
     const data = await response.json().catch(() => null)
     if (!response.ok || !data?.processing) throw new Error(data?.error || (response.status === 404
       ? "Processing is unavailable on this server. Restart the local app to load the update." : "Could not start processing."))
     updateProcessing(id, data.processing)
-  }, [updateProcessing])
+  }, [preferences.serviceTier, updateProcessing])
 
   const scenesById = useMemo(() => new Map(scenes.map(scene => [scene.source.scene_id, scene])), [scenes])
   const scene = scenesById.get(activeId) || scenes[0]
   const references = useMemo(() => new Map(registry.characters.map(item => [item.character_id, item.reference_path])), [registry])
   const { filtered, counts, appliedQuery, appliedFilters, pending: searchPending } = useSceneSearch(scenes, query, characters, scope)
-  const statusPreview = useMemo(() => previewProcessing(debug), [debug])
+  const statusPreview = useMemo(() => previewProcessing(statusPreviewState, statusPreviewProgress), [statusPreviewState, statusPreviewProgress])
   const hasFilters = Boolean(query.trim() || characters.length || scope !== "all")
   const selectScene = useCallback((item: Scene) => {
     if (loopSceneId && loopSceneId !== item.source.scene_id) setLoopSceneId(null)
@@ -217,18 +219,18 @@ export default function App() {
     return () => { document.removeEventListener("keydown", keyboard); motion.removeEventListener("change", respectMotion) }
   }, [])
 
-  return <TooltipProvider><div className="video-studio" data-preparing={preparing} data-status-position={debug.position} data-reduced-motion={debug.reducedMotion} data-switching={switchingProject} data-timeline-hidden={debug.hideTimeline} data-video-blur={debug.blurVideo === null ? "auto" : debug.blurVideo ? "on" : "off"}>
+  return <TooltipProvider><div className="video-studio" data-preparing={preparing} data-switching={switchingProject}>
     <main className="canvas-frame" aria-label="Video analysis canvas">
-      {preparing && video ? <AmbientVideo key={video.video_id} video={video} playbackHost={previewPlaybackHost} /> : loading || (video && loadedProjectId !== videoId && !error) ? <Skeleton className="canvas-loading" /> : video && scene ? <VideoPlayer key={videoId} video={video} scenes={scenes} timelineScenes={filtered} loopSceneId={loopSceneId} scene={scene}
+      {preparing && video ? <AmbientVideo key={video.video_id} video={video} /> : loading || (video && loadedProjectId !== videoId && !error) ? <Skeleton className="canvas-loading" /> : video && scene ? <VideoPlayer key={videoId} video={video} scenes={scenes} timelineScenes={filtered} loopSceneId={loopSceneId} scene={scene}
         mode={(view === "explorer" && !processingBusy) || view === "settings" ? mode : "inactive"} autoplay={preferences.autoplay} fit={false}
         seekRequest={seekRequest} onMode={setMode} onTime={updateTime} onFace={faceSelected}
         controlsHosts={controlsHosts} mediaRef={media} />
         : <Empty className="canvas-empty"><EmptyHeader><EmptyMedia variant="icon"><Film /></EmptyMedia><EmptyTitle>A little context changes everything.</EmptyTitle><EmptyDescription>Open the project picker to add a video or find your next moment.</EmptyDescription></EmptyHeader></Empty>}
       {scene && !switchingProject && video?.has_analysis !== false && <SceneInfo key={`context-${videoId}`} scene={scene} query={appliedQuery} videoId={videoId} references={references} onCharacter={filterCharacter} onSearch={searchContextWord} />}
-      <SiteHeader videos={videos} videoId={videoId} onVideo={selectProject} onUpload={uploadVideo} onRename={renameProject} onResume={resumeProcessing} loading={switchingProject} preview={statusPreview} reducedMotion={debug.reducedMotion} onActivityChange={setProcessingBusy}
+      <SiteHeader videos={videos} videoId={videoId} onVideo={selectProject} onUpload={uploadVideo} onRename={renameProject} onResume={resumeProcessing} loading={switchingProject} preview={statusPreview} onActivityChange={setProcessingBusy}
         search={{ query, onQuery: setQuery, searchRef: search, resultCount: filtered.length, totalCount: scenes.length, filtered: hasFilters,
           pending: searchPending, onReset: resetFilters, disabled: loading || !scene, controlsVisible: Boolean(hasFrames && !preparing && !loading && scene),
-          onPlayHost: setPlayHost, onTimeHost: setTimeHost, onActionsHost: setActionsHost, characterCount: characters.length, beam: debug.beam }} />
+          onPlayHost: setPlayHost, onTimeHost: setTimeHost, onActionsHost: setActionsHost, characterCount: characters.length, searchPreview: searchPreviewFor(statusPreviewState) }} />
       <AppSidebar videoId={videoId} references={references} view={view} characters={characters} inspector={view === "explorer" ? inspector : ""} scenes={scenes} onView={setView} onCharacter={filterCharacter} onInspector={openInspector} />
       {error && <Alert variant="destructive" className="canvas-error"><AlertCircle /><AlertTitle>Could not load analysis</AlertTitle><AlertDescription>{error}</AlertDescription></Alert>}
       <section className="canvas-inspector" style={{ top: inspectorTop }} aria-label="Scene inspector" hidden={!inspector || view !== "explorer"}>
@@ -240,8 +242,9 @@ export default function App() {
         <div className="analysis-heading"><h1>Analysis overview</h1></div>
         <div className="overview-content"><AnalyticsBoundary key={videoId}><AnalysisOverview scenes={scenes} videoId={videoId} references={references} onCharacter={filterCharacter} /></AnalyticsBoundary></div>
       </section>}
-      {view === "settings" && <WorkspaceSettings debug={debug} onChange={setDebug} onReset={() => setDebug(DEFAULT_DEBUG)} accent={accent} frames={loadedProjectId === videoId ? scenes.length : 0} loading={loading} job={video?.processing} onPlaybackHost={setPreviewPlaybackHost} preparing={preparing} />}
+      {view === "settings" && <WorkspaceSettings tier={preferences.serviceTier} onTier={serviceTier => setPreferences(current => ({ ...current, serviceTier }))}
+        status={statusPreviewState} onStatus={setStatusPreviewState} progress={statusPreviewProgress} onProgress={setStatusPreviewProgress} />}
     </main>
-    {!loading && hasFrames && scenes.length > 0 && !debug.hideTimeline && <SceneTimeline key={`timeline-${videoId}`} scenes={filtered} total={scenes.length} searchActive={Boolean(appliedQuery.trim())} scene={scene} time={playbackTime} videoId={videoId} loopSceneId={loopSceneId} onSelect={selectScene} onLoop={loopScene} onSeek={seekTo} onReset={resetFilters} player={media} />}
+    {!loading && hasFrames && scenes.length > 0 && <SceneTimeline key={`timeline-${videoId}`} scenes={filtered} total={scenes.length} searchActive={Boolean(appliedQuery.trim())} scene={scene} time={playbackTime} videoId={videoId} loopSceneId={loopSceneId} onSelect={selectScene} onLoop={loopScene} onSeek={seekTo} onReset={resetFilters} player={media} />}
   </div></TooltipProvider>
 }

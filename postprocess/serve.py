@@ -182,8 +182,15 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     stage = payload.get("stage") if isinstance(payload, dict) else None
                     if not isinstance(stage, str):
                         raise ValueError("Choose the stage to start.")
-                    self.send_json({"processing": self.processing.start(folder, source, stage)}, status=202)
-                except (ValueError, TypeError):
+                    service_tier = payload.get("service_tier", "standard") if isinstance(payload, dict) else "standard"
+                    if not isinstance(service_tier, str):
+                        raise ValueError("Choose Standard or Flex processing.")
+                    self.send_json({"processing": self.processing.start(folder, source, stage, service_tier)}, status=202)
+                except json.JSONDecodeError:
+                    self.send_json({"error": "This stage cannot start yet. Refresh the project and complete the earlier stage first."}, status=409)
+                except ValueError as error:
+                    self.send_json({"error": str(error)}, status=409)
+                except TypeError:
                     self.send_json({"error": "This stage cannot start yet. Refresh the project and complete the earlier stage first."}, status=409)
             return
         if urlsplit(self.path).path != "/api/videos":

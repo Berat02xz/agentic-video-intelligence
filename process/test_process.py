@@ -25,8 +25,8 @@ from .analyze_frames import (
     analyze_frames, prepare_requests, publish_results, read_result, result_path, save_result,
 )
 from .openai_client import (
-    Settings, api_error, create_client, estimate_cost, interpret_response,
-    request_body, submit_batch, write_batch_files,
+    Settings, api_error, create_client, create_response, estimate_cost, interpret_response,
+    request_body, resource_unavailable, submit_batch, write_batch_files,
 )
 from .schema import FrameAnalysis, response_format
 
@@ -132,6 +132,7 @@ class SchemaAndCostTests(unittest.TestCase):
         usage = response()["usage"]
         self.assertAlmostEqual(estimate_cost(usage, "gpt-6-luna", "immediate"), 0.000205)
         self.assertAlmostEqual(estimate_cost(usage, "gpt-6-luna", "batch"), 0.0001025)
+        self.assertAlmostEqual(estimate_cost(usage, "gpt-6-luna", "flex"), 0.0001025)
         # output_tokens already includes reasoning tokens; do not add them twice.
         cached = {"input_tokens": 1000, "output_tokens": 100,
                   "input_tokens_details": {"cached_tokens": 600, "cache_write_tokens": 200},
@@ -155,6 +156,15 @@ class SchemaAndCostTests(unittest.TestCase):
         self.assertTrue(fatal)
         self.assertIn("401", message)
         self.assertNotIn("SECRET", message)
+
+    def test_flex_capacity_errors_are_nonfatal(self):
+        capacity = APIStatusError("429", response=MagicMock(status_code=429, headers={}), body={"error": {"code": "flex_unavailable", "type": "resource_unavailable"}})
+        quota = APIStatusError("429", response=MagicMock(status_code=429, headers={}), body={"error": {"code": "insufficient_quota"}})
+        self.assertTrue(resource_unavailable(capacity))
+        self.assertFalse(resource_unavailable(quota))
+        message, fatal = api_error(capacity)
+        self.assertFalse(fatal)
+        self.assertIn("unavailable", message.lower())
 
 
 class ProcessTests(unittest.TestCase):
@@ -300,6 +310,26 @@ class ProcessTests(unittest.TestCase):
         save_json(self.folder / "scenes.json", self.document)
         with self.assertRaisesRegex(ValueError, "Duplicate frame"):
             self.items()
+
+    def test_flex_request_body_and_retry(self):
+        item = self.items()[0]
+        standard = request_body(item, self.folder, self.settings)
+        flex = request_body(item, self.folder, self.settings, service_tier="flex")
+        self.assertNotIn("service_tier", standard)
+        self.assertEqual(flex["service_tier"], "flex")
+        client = MagicMock()
+        flex_client = MagicMock()
+        client.with_options.return_value = flex_client
+        flex_call = flex_client.responses.create
+        flex_call.side_effect = [
+            APIStatusError("429", response=MagicMock(status_code=429, headers={}), body={"error": {"code": "flex_unavailable"}}),
+            MagicMock(model_dump=MagicMock(return_value=response("resp_flex"))),
+        ]
+        with patch("process.openai_client.time.sleep"):
+            result = create_response(client, item, self.folder, self.settings, "flex")
+        self.assertEqual(result.model_dump.return_value["id"], "resp_flex")
+        self.assertEqual(flex_call.call_count, 2)
+        self.assertEqual(flex_call.call_args.kwargs.get("service_tier"), "flex")
 
     def test_request_contains_real_jpeg_strict_schema_and_explicit_reasoning(self):
         item = self.items()[1]
