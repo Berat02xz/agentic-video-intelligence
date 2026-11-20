@@ -210,8 +210,34 @@ The Python endpoint `POST /api/videos/<video_id>/search` runs a bounded Response
 3. **Agentic MCP Bridge & Search (`postprocess/agent_search.py`, `postprocess/retrieval.py`):**
    * **Stateless Responses loop (`store=False`, `parallel_tool_calls=True`, `MAX_ROUNDS=8`, `MAX_CALLS=24`, `max_output_tokens=1600`):** `tool_choice="required"` on turn 0 prevents answering from priors without inspecting evidence; `parallel_tool_calls=True` lets the model issue up to 3 visual synonym queries in round 1 (1 round-trip instead of 3); on the final round (`turn == MAX_ROUNDS - 1`), `tool_choice="none"` forces a grounded answer from already-retrieved scenes instead of failing at the step limit.
    * **Why `neighbors=6` in `get_segment_context`:** Single-frame VLM descriptions are literal (e.g., *"leaning dramatically backward on a greenish paved surface"* in `scene_1859`) and do not contain film jargon (`"bullet time"`) or character names (`"Neo"`). When a keyword search lands on a nearby action beat (e.g., `scene_1852` or `scene_1854` with `"motion-blurred"` / `"rooftop"`), `neighbors=2` stopped 3 scenes short of `scene_1859`. Widening `neighbors` to `6` lets the agent inspect 13 surrounding scenes in a single call to pinpoint the climax.
-   * **Lexical ranking (`search_video_segments`):** Strips generic query words (`scene`, `time`, `moment`, `video`, etc.), stems whole tokens with the English Snowball stemmer (`snowballstemmer`) over allowed **content values only** (not JSON field names), and compares one canonical stem on both the query and the scene. Stems are cached per scene when evidence loads. This keeps inflections (`dodging`/`dodge`, `houses`/`house`, `running`/`run`) without generating extra spellings such as `car`→`care`. Scores rare terms higher via IDF (`1 / (1 + df)`), adds a `+0.5` bonus per match in `visual_summary`/`visible_actions`, and adds `+2.0` for exact phrase matches on the stemmed token sequence. Snowball still over-stems some unrelated words (for example `university`/`universal` stay distinct, but `generation` and `generator` share a stem, and irregulars such as `go`/`went` do not).
+   * **Lexical ranking (`search_video_segments`):** Strips generic query words (`scene`, `time`, `moment`, `video`, etc.), then matches whole tokens by English Snowball stem (see below). Scores rare stems higher via IDF (`1 / (1 + df)`), adds a `+0.5` bonus per match in `visual_summary`/`visible_actions`, and adds `+2.0` when the stemmed query phrase appears in order.
    * **Grounding & telemetry:** Every cited `scene_id` (both in `scene_ids` and inline in `text`) must exist in `evidence.by_id` and have been returned by a tool call (`seen` set) during that session. Per-round and request-total `input_tokens`, `output_tokens`, `cached_input_tokens`, and `estimated_cost_usd` (cache-aware at $0.01/M cached vs $0.10/M uncached input for GPT-6 Luna) are saved in `data/<video_id>/agent_requests/<request_id>.json`.
+
+#### English Snowball stemmer
+
+`search_video_segments` is keyword search, not embeddings. Scene descriptions and the agent's queries rarely use the same inflection: a frame may say "People dodge incoming debris" or "Athletes run laps" while the question says "dodging" or "running". Exact string match misses those, and a raw substring match is worse in the other direction (`man` hits `woman`).
+
+The retrieval code uses the English Snowball stemmer from the pure-Python package `snowballstemmer` (pinned in `requirements.txt`). Snowball is the same algorithm family as Porter, published by the Snowball project. It does not look words up in a dictionary and it does not download a model. For each whole token it returns one short stem. The query token and the scene token match only when those stems are equal. Stems are computed once per scene when the project evidence loads, and again once per query word at search time, then reused for IDF, ranking, and the phrase bonus.
+
+What that buys:
+
+- Verb and noun inflections line up. `dodge`, `dodges`, `dodged`, and `dodging` share a stem, as do `house`/`houses`, `bullet`/`bullets`, `run`/`running`, and `sit`/`sitting` (including the doubled consonant in `running` and `sitting`).
+- Matching stays on whole tokens from the allowed text values (`visual_summary`, `setting`, `objects`, `subjects`, `visible_actions`, character actions, and dialogue only when `include_dialogue` is true). JSON field names such as `setting` or `visible_actions` are not searchable text, so a query that is only the word `setting` does not hit every analysed scene.
+- Nearby but different words stay different. `car` does not match `care`, `hat` does not match `hate`, `dog` does not match `doge`, and `man` does not match `woman`. An earlier experiment that invented extra spellings (`car` + `e`, and so on) created those false hits; comparing one stem on both sides does not.
+
+Examples, query against saved scene text:
+
+| Query | Scene text | Match |
+| --- | --- | --- |
+| `dodging` | People dodge incoming debris | yes |
+| `houses` | a house on the corner | yes |
+| `running` | Athletes run laps | yes |
+| `sitting` | Students sit quietly | yes |
+| `man` | a woman in the kitchen | no |
+| `car` | Drivers care for the vehicle | no |
+| `setting` | (the word appears only as a JSON field name) | no |
+
+Snowball is deliberately small, so some cases stay wrong and the agent is expected to try another wording. Irregulars do not collapse (`go` does not match `went`, `leaf` does not match `leaves`). A few unrelated words share a stem (`generator` and `generation`). It also cannot bridge a paraphrase with no shared stem (`bullet time` still needs the literal posture words, which is what `neighbors=6` and synonym queries are for).
 
 The request includes the scene and source time from when typing began, so literal filtering does not change what "this room" refers to. Every tool stays inside the selected project. The agent can try synonyms and inspect summaries; this version has no vector index. Descriptions may not distinguish similar rooms, and sampled evidence can miss events. Search returns up to 10 best matches, even for requests for "all" scenes. Retrieval pages are capped at 10 scenes; additional pages and full context are requested only as needed. These results do not claim exhaustive coverage.
 
@@ -254,7 +280,7 @@ The first caps the JSON text from one tool result; the second caps the total ret
 
 ### Future Option (#4): Hybrid Lexical + Local Semantic Embeddings
 
-Currently, `search_video_segments` is purely lexical (stop-word filtering + suffix stemming + IDF + action-field boost). A planned thesis extension is adding a `semantic_search_scenes` MCP tool backed by embeddings of `visual_summary + visible_actions`:
+Currently, `search_video_segments` is purely lexical (stop-word filtering + English Snowball stems + IDF + action-field boost). A planned thesis extension is adding a `semantic_search_scenes` MCP tool backed by embeddings of `visual_summary + visible_actions`:
 
 * **Pros:** Bridges conceptual gaps with zero keyword overlap (e.g., `"bullet time"` → `"leaning dramatically backward"`), often resolves queries in 1 hop with fewer agent rounds/tokens, and enables a direct thesis ablation comparing *pure lexical MCP* vs. *hybrid lexical + semantic MCP*.
 * **Cons:** Requires an extra indexing step (local `sentence-transformers` model weights or OpenAI Embeddings API calls), index synchronization whenever `scenes_analysis.json` changes, additional vector-search dependencies in a currently pure-JSON retrieval module, and less transparent ranking than deterministic IDF scoring.
