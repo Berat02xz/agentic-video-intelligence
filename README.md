@@ -210,7 +210,7 @@ The Python endpoint `POST /api/videos/<video_id>/search` runs a bounded Response
 3. **Agentic MCP Bridge & Search (`postprocess/agent_search.py`, `postprocess/retrieval.py`):**
    * **Stateless Responses loop (`store=False`, `parallel_tool_calls=True`, `MAX_ROUNDS=8`, `MAX_CALLS=24`, `max_output_tokens=1600`):** `tool_choice="required"` on turn 0 prevents answering from priors without inspecting evidence; `parallel_tool_calls=True` lets the model issue up to 3 visual synonym queries in round 1 (1 round-trip instead of 3); on the final round (`turn == MAX_ROUNDS - 1`), `tool_choice="none"` forces a grounded answer from already-retrieved scenes instead of failing at the step limit.
    * **Why `neighbors=6` in `get_segment_context`:** Single-frame VLM descriptions are literal (e.g., *"leaning dramatically backward on a greenish paved surface"* in `scene_1859`) and do not contain film jargon (`"bullet time"`) or character names (`"Neo"`). When a keyword search lands on a nearby action beat (e.g., `scene_1852` or `scene_1854` with `"motion-blurred"` / `"rooftop"`), `neighbors=2` stopped 3 scenes short of `scene_1859`. Widening `neighbors` to `6` lets the agent inspect 13 surrounding scenes in a single call to pinpoint the climax.
-   * **Lexical ranking (`search_video_segments`):** Strips generic query words (`scene`, `time`, `moment`, `video`, etc.), applies lightweight suffix stemming (`ing`, `ed`, `es`, `s` for ≥4-char tokens so `bullets` ↔ `bullet`, `dodging` ↔ `dodge`, `leaning` ↔ `lean`), matches query tokens with word boundaries over allowed **content values only** (not JSON field names such as `setting` or `visible_actions`), scores rare terms higher via IDF (`1 / (1 + df)`), adds a `+0.5` bonus per match in `visual_summary`/`visible_actions`, and adds `+2.0` for exact phrase matches.
+   * **Lexical ranking (`search_video_segments`):** Strips generic query words (`scene`, `time`, `moment`, `video`, etc.), matches whole tokens over allowed **content values only** (not JSON field names such as `setting` or `visible_actions`) using compatible inflection forms (`-ing`/`-ed` with silent *e*, `-s`/`-es`, `-ies`/`-y`) so `dodging` ↔ `dodge`/`dodges` and `house` ↔ `houses` without substring false positives such as `man` ⊆ `woman`, scores rare terms higher via IDF (`1 / (1 + df)`), adds a `+0.5` bonus per match in `visual_summary`/`visible_actions`, and adds `+2.0` for exact phrase matches.
    * **Grounding & telemetry:** Every cited `scene_id` (both in `scene_ids` and inline in `text`) must exist in `evidence.by_id` and have been returned by a tool call (`seen` set) during that session. Per-round and request-total `input_tokens`, `output_tokens`, `cached_input_tokens`, and `estimated_cost_usd` (cache-aware at $0.01/M cached vs $0.10/M uncached input for GPT-6 Luna) are saved in `data/<video_id>/agent_requests/<request_id>.json`.
 
 The request includes the scene and source time from when typing began, so literal filtering does not change what "this room" refers to. Every tool stays inside the selected project. The agent can try synonyms and inspect summaries; this version has no vector index. Descriptions may not distinguish similar rooms, and sampled evidence can miss events. Search returns up to 10 best matches, even for requests for "all" scenes. Retrieval pages are capped at 10 scenes; additional pages and full context are requested only as needed. These results do not claim exhaustive coverage.
@@ -734,6 +734,12 @@ Cost estimates use GPT-6 Luna Standard rates verified on November 19, 2026: inpu
 Exit codes: `0` for a successful dry run, completed analysis, or pending submission; `2` for a snapshot containing failed/refused frames; `1` for a fatal error; `130` for interruption.
 
 ### Tests
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -v
+```
+
+Equivalent explicit discovery from the repository root:
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -t . -s tests -p "test_*.py" -v

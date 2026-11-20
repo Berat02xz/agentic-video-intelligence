@@ -170,7 +170,7 @@ class ViewerTests(unittest.TestCase):
 
     def test_upload_waits_for_explicit_stage_and_status_publishes_progress(self):
         from postprocess.ingestion import ProcessingJobs
-        from .test_ingestion import complete_stage
+        from tests.test_ingestion import complete_stage
         finished = threading.Event()
         calls = []
         def runner(command, folder, progress):

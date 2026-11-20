@@ -232,6 +232,46 @@ class AgentSearchTests(unittest.TestCase):
         self.assertEqual(evidence.call("search_video_segments", {"query": "woman", "offset": 0, "limit": 10})["total"], 1)
         self.assertEqual(evidence.call("search_video_segments", {"query": "woman", "offset": 0, "limit": 10})["scenes"][0]["scene_id"], "scene_0001")
 
+    def test_keyword_search_links_silent_e_and_plural_forms(self):
+        path = self.folder / "analysis/scenes_analysis.json"
+        frames = json.loads(path.read_text())["frames"]
+        frames[0]["analysis"].update({
+            "visual_summary": "People dodge incoming objects",
+            "setting": "Street",
+            "objects": ["debris"],
+            "subjects": ["people"],
+            "visible_actions": ["dodging"],
+        })
+        frames[1]["analysis"].update({
+            "visual_summary": "Suburban houses line the road",
+            "setting": "Suburb",
+            "objects": [],
+            "subjects": [],
+            "visible_actions": [],
+        })
+        frames[2]["analysis"].update({
+            "visual_summary": "An empty hallway",
+            "setting": "Hallway",
+            "objects": [],
+            "subjects": [],
+            "visible_actions": [],
+        })
+        path.write_text(json.dumps({"frames": frames}))
+        evidence = VideoEvidence(self.folder)
+        queries = {
+            "dodging": "scene_0001",
+            "dodges": "scene_0001",
+            "dodged": "scene_0001",
+            "dodge": "scene_0001",
+            "house": "scene_0002",
+            "houses": "scene_0002",
+        }
+        for query, scene_id in queries.items():
+            with self.subTest(query=query):
+                hits = evidence.call("search_video_segments", {"query": query, "offset": 0, "limit": 10})
+                self.assertEqual(hits["total"], 1)
+                self.assertEqual(hits["scenes"][0]["scene_id"], scene_id)
+
     def test_search_filters_filler_words_and_prefers_rare_terms(self):
         path = self.folder / "analysis/scenes_analysis.json"
         frames = json.loads(path.read_text())["frames"]

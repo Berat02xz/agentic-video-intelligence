@@ -12,13 +12,41 @@ STOP_WORDS = frozenset({
 
 
 def word_variants(word: str) -> tuple[str, ...]:
-    """Return the word and a lightweight stem for >=4-char tokens so inflections match."""
-    variants = [word]
-    for suffix in ("ing", "ed", "es", "s"):
-        if word.endswith(suffix) and len(word) - len(suffix) >= 4:
-            variants.append(word[: -len(suffix)])
-            break
-    return tuple(variants)
+    """Return compatible whole-word forms for suffix stems and silent-e verbs."""
+    forms = {word}
+    length = len(word)
+    if length < 3:
+        return (word,)
+
+    def add_stem(stem: str):
+        if len(stem) >= 3:
+            forms.add(stem)
+            if not stem.endswith("e"):
+                forms.add(stem + "e")
+
+    if word.endswith("ing") and length >= 5:
+        add_stem(word[:-3])
+    elif word.endswith("ed") and length >= 4:
+        add_stem(word[:-2])
+    elif word.endswith("ies") and length >= 5:
+        forms.add(word[:-3] + "y")
+    elif word.endswith("es") and length >= 4:
+        forms.add(word[:-1])
+        add_stem(word[:-2])
+    elif word.endswith("s") and not word.endswith("ss") and length >= 4:
+        forms.add(word[:-1])
+
+    for base in tuple(forms):
+        if base.endswith("e") and len(base) >= 4:
+            root = base[:-1]
+            forms.add(root)
+            forms.update({root + "ing", root + "ed", base + "s", root + "es"})
+        elif len(base) >= 3 and base not in STOP_WORDS:
+            forms.update({base + "s", base + "ing", base + "ed"})
+            if not base.endswith("e"):
+                forms.update({base + "e", base + "es", base + "e" + "s"})
+
+    return tuple(forms)
 
 
 def searchable_parts(analysis, dialogue, include_dialogue: bool) -> list[str]:
@@ -48,15 +76,16 @@ def tokenized_search_text(parts: list[str]) -> str:
     return " ".join(re.findall(r"\w+", " ".join(parts).casefold()))
 
 
-def variant_forms(variants: tuple[str, ...]) -> set[str]:
-    forms = set(variants)
-    for variant in variants:
-        forms.update(word_variants(variant))
-    return forms
+def lexical_forms(word: str) -> frozenset[str]:
+    return frozenset(word_variants(word))
 
 
 def token_matches_variants(token: str, variants: tuple[str, ...]) -> bool:
-    return bool(variant_forms(word_variants(token)) & variant_forms(variants))
+    evidence = lexical_forms(token)
+    query = set()
+    for variant in variants:
+        query.update(lexical_forms(variant))
+    return bool(evidence & query)
 
 
 def any_variant_matches_text(search_text: str, variants: tuple[str, ...]) -> bool:
