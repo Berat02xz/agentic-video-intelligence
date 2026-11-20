@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from postprocess.search_history import SearchMetrics, estimate_cost, request_history
+from postprocess.search_history import SearchMetrics, estimate_cost, report_cached_input_tokens, request_history
 
 
 class SearchHistoryTests(unittest.TestCase):
@@ -14,6 +14,11 @@ class SearchHistoryTests(unittest.TestCase):
         self.assertIsNone(estimate_cost(usage, "other-model"))
         self.assertIsNone(estimate_cost({}, "gpt-6-luna"))
         self.assertIsNone(estimate_cost({"input_tokens": -1, "output_tokens": 1}, "gpt-6-luna"))
+        self.assertEqual(report_cached_input_tokens({"input_tokens": 10, "input_tokens_details": ["cached"]}), 0)
+        self.assertEqual(report_cached_input_tokens({"input_tokens": 10, "input_tokens_details": {"cached_tokens": "400"}}), 0)
+        self.assertEqual(report_cached_input_tokens({"input_tokens": 10, "input_tokens_details": {"cached_tokens": 4.0}}), 4)
+        self.assertIsNone(report_cached_input_tokens({"input_tokens_details": {"cached_tokens": 4}}))
+        self.assertAlmostEqual(estimate_cost({"input_tokens": 10, "output_tokens": 1, "input_tokens_details": "nope"}, "gpt-6-luna"), .0000015)
 
     def test_partial_failure_pagination_and_project_isolation(self):
         with TemporaryDirectory() as temporary:

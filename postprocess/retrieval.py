@@ -2,7 +2,10 @@
 
 import json
 import re
+from functools import lru_cache
 from pathlib import Path
+
+import snowballstemmer
 
 STOP_WORDS = frozenset({
     "a", "an", "and", "are", "at", "clip", "clips", "for", "in", "is", "it",
@@ -11,42 +14,13 @@ STOP_WORDS = frozenset({
 })
 
 
-def word_variants(word: str) -> tuple[str, ...]:
-    """Return compatible whole-word forms for suffix stems and silent-e verbs."""
-    forms = {word}
-    length = len(word)
-    if length < 3:
-        return (word,)
+_STEMMER = snowballstemmer.stemmer("english")
 
-    def add_stem(stem: str):
-        if len(stem) >= 3:
-            forms.add(stem)
-            if not stem.endswith("e"):
-                forms.add(stem + "e")
 
-    if word.endswith("ing") and length >= 5:
-        add_stem(word[:-3])
-    elif word.endswith("ed") and length >= 4:
-        add_stem(word[:-2])
-    elif word.endswith("ies") and length >= 5:
-        forms.add(word[:-3] + "y")
-    elif word.endswith("es") and length >= 4:
-        forms.add(word[:-1])
-        add_stem(word[:-2])
-    elif word.endswith("s") and not word.endswith("ss") and length >= 4:
-        forms.add(word[:-1])
-
-    for base in tuple(forms):
-        if base.endswith("e") and len(base) >= 4:
-            root = base[:-1]
-            forms.add(root)
-            forms.update({root + "ing", root + "ed", base + "s", root + "es"})
-        elif len(base) >= 3 and base not in STOP_WORDS:
-            forms.update({base + "s", base + "ing", base + "ed"})
-            if not base.endswith("e"):
-                forms.update({base + "e", base + "es", base + "e" + "s"})
-
-    return tuple(forms)
+@lru_cache(maxsize=8192)
+def canonical_stem(word: str) -> str:
+    """Map one whole token to a Snowball English stem. Query and evidence use the same stem."""
+    return _STEMMER.stemWord(word)
 
 
 def searchable_parts(analysis, dialogue, include_dialogue: bool) -> list[str]:
@@ -72,36 +46,45 @@ def searchable_parts(analysis, dialogue, include_dialogue: bool) -> list[str]:
     return parts
 
 
-def tokenized_search_text(parts: list[str]) -> str:
-    return " ".join(re.findall(r"\w+", " ".join(parts).casefold()))
+def content_tokens(parts: list[str]) -> tuple[str, ...]:
+    if not parts:
+        return ()
+    return tuple(re.findall(r"\w+", " ".join(parts).casefold()))
 
 
-def lexical_forms(word: str) -> frozenset[str]:
-    return frozenset(word_variants(word))
+def stem_sequence(tokens: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(canonical_stem(token) for token in tokens)
 
 
-def token_matches_variants(token: str, variants: tuple[str, ...]) -> bool:
-    evidence = lexical_forms(token)
-    query = set()
-    for variant in variants:
-        query.update(lexical_forms(variant))
-    return bool(evidence & query)
+def search_index(analysis, dialogue) -> dict:
+    """Stem allowed content once per scene. Dialogue stays separate so the default search can skip it."""
+    visual = stem_sequence(content_tokens(searchable_parts(analysis, [], False)))
+    spoken = stem_sequence(content_tokens(searchable_parts(None, dialogue, True)))
+    action = stem_sequence(content_tokens(searchable_parts(
+        {"visual_summary": (analysis or {}).get("visual_summary", ""),
+         "visible_actions": (analysis or {}).get("visible_actions", [])} if analysis else None,
+        [], False)))
+    return {"visual": visual, "visual_stems": frozenset(visual), "dialogue": spoken,
+            "dialogue_stems": frozenset(spoken), "action_stems": frozenset(action)}
 
 
-def any_variant_matches_text(search_text: str, variants: tuple[str, ...]) -> bool:
-    return any(token_matches_variants(token, variants) for token in search_text.split())
+def indexed_stems(index: dict, include_dialogue: bool) -> frozenset[str]:
+    if include_dialogue:
+        return index["visual_stems"] | index["dialogue_stems"]
+    return index["visual_stems"]
 
 
-def phrase_present(text: str, phrase: str) -> bool:
-    phrase_tokens = phrase.split()
-    text_tokens = text.split()
-    if not phrase_tokens or len(text_tokens) < len(phrase_tokens):
+def indexed_sequence(index: dict, include_dialogue: bool) -> tuple[str, ...]:
+    if include_dialogue:
+        return index["visual"] + index["dialogue"]
+    return index["visual"]
+
+
+def phrase_in_sequence(sequence: tuple[str, ...], phrase: tuple[str, ...]) -> bool:
+    width = len(phrase)
+    if width < 2 or len(sequence) < width:
         return False
-    width = len(phrase_tokens)
-    return any(
-        all(token_matches_variants(text_tokens[index + offset], word_variants(phrase_tokens[offset])) for offset in range(width))
-        for index in range(len(text_tokens) - width + 1)
-    )
+    return any(sequence[start:start + width] == phrase for start in range(len(sequence) - width + 1))
 
 
 def visual_evidence(analysis):
@@ -155,8 +138,10 @@ class VideoEvidence:
             source = frame.get("source", {})
             analysis = frame.get("analysis") if frame.get("status") == "completed" else None
             dialogue = source.get("dialogue_context") or [transcript[key] for key in scene.get("transcript_segment_ids", []) if key in transcript]
+            projected = visual_evidence(analysis)
+            spoken = [{k: s.get(k) for k in ("start_time", "end_time", "text")} for s in dialogue]
             self.scenes.append({"scene_id": scene_id, "start_time": scene["start_time"], "end_time": scene["end_time"],
-                                "analysis": visual_evidence(analysis), "dialogue": [{k: s.get(k) for k in ("start_time", "end_time", "text")} for s in dialogue]})
+                                "analysis": projected, "dialogue": spoken, "search_index": search_index(projected, spoken)})
         self.scenes.sort(key=lambda s: (s["start_time"], s["scene_id"]))
         self.by_id = {s["scene_id"]: s for s in self.scenes}
 
@@ -211,25 +196,22 @@ class VideoEvidence:
             raw_words = set(re.findall(r"\w+", arguments["query"].casefold()))
             content_words = raw_words - STOP_WORDS
             words = content_words or raw_words
-            variants = {word: word_variants(word) for word in words}
-            phrase = " ".join(re.findall(r"\w+", arguments["query"].casefold()))
-            texts = []
+            include_dialogue = arguments["include_dialogue"]
+            query_stems = {word: canonical_stem(word) for word in words}
+            phrase = tuple(canonical_stem(token) for token in re.findall(r"\w+", arguments["query"].casefold()))
+            prepared = []
             for scene in scenes:
-                analysis = scene["analysis"] or {}
-                include_dialogue = arguments["include_dialogue"]
-                full_text = tokenized_search_text(searchable_parts(analysis, scene["dialogue"], include_dialogue))
-                action_only = tokenized_search_text(searchable_parts(
-                    {"visual_summary": analysis.get("visual_summary", ""), "visible_actions": analysis.get("visible_actions", [])},
-                    [], False))
-                texts.append((scene, full_text, action_only))
-            df = {word: sum(any_variant_matches_text(full, variants[word]) for _, full, _ in texts) for word in words}
+                index = scene["search_index"]
+                prepared.append((scene, indexed_stems(index, include_dialogue), index["action_stems"],
+                                 indexed_sequence(index, include_dialogue)))
+            df = {word: sum(query_stems[word] in stems for _, stems, _, _ in prepared) for word in words}
             ranked = []
-            for scene, full, action_text in texts:
-                matched = [word for word in words if any_variant_matches_text(full, variants[word])]
+            for scene, stems, action_stems, sequence in prepared:
+                matched = [word for word in words if query_stems[word] in stems]
                 if matched:
                     idf_score = sum(1.0 / (1.0 + df[word]) for word in matched)
-                    action_bonus = sum(0.5 for word in matched if any_variant_matches_text(action_text, variants[word]))
-                    phrase_bonus = 2.0 if len(words) > 1 and phrase_present(full, phrase) else 0.0
+                    action_bonus = sum(0.5 for word in matched if query_stems[word] in action_stems)
+                    phrase_bonus = 2.0 if len(words) > 1 and phrase_in_sequence(sequence, phrase) else 0.0
                     ranked.append((len(matched) * 10.0 + idf_score + action_bonus + phrase_bonus, scene))
             scenes = [s for _, s in sorted(ranked, key=lambda item: (-item[0], item[1]["start_time"]))]
         offset, limit = arguments["offset"], arguments["limit"]

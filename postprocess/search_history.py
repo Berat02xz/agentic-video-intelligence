@@ -11,14 +11,25 @@ LOGGER = logging.getLogger(__name__)
 PRICING_DATE = "2026-11-15"
 
 
+def _nonnegative_int(value) -> int | None:
+    if type(value) is bool:
+        return None
+    if type(value) is int:
+        return value if value >= 0 else None
+    if type(value) is float and value >= 0 and value.is_integer():
+        return int(value)
+    return None
+
+
 def report_cached_input_tokens(usage: dict | None) -> int | None:
-    if not usage:
+    if not isinstance(usage, dict):
         return None
-    incoming = usage.get("input_tokens")
-    if type(incoming) is not int or incoming < 0:
+    incoming = _nonnegative_int(usage.get("input_tokens"))
+    if incoming is None:
         return None
-    details = usage.get("input_tokens_details") or {}
-    return min(incoming, max(0, details.get("cached_tokens") or 0))
+    details = usage.get("input_tokens_details")
+    cached = _nonnegative_int(details.get("cached_tokens")) if isinstance(details, dict) else 0
+    return min(incoming, cached or 0)
 
 
 def estimate_cost(usage: dict | None, model: str) -> float | None:
@@ -28,9 +39,9 @@ def estimate_cost(usage: dict | None, model: str) -> float | None:
     incoming, outgoing = usage.get("input_tokens"), usage.get("output_tokens")
     if any(type(n) is not int or n < 0 for n in (incoming, outgoing)):
         return None
-    details = usage.get("input_tokens_details") or {}
-    cached = min(incoming, max(0, details.get("cached_tokens") or 0))
-    writes = min(incoming - cached, max(0, details.get("cache_write_tokens") or 0))
+    details = usage.get("input_tokens_details") if isinstance(usage.get("input_tokens_details"), dict) else {}
+    cached = min(incoming, _nonnegative_int(details.get("cached_tokens")) or 0)
+    writes = min(incoming - cached, _nonnegative_int(details.get("cache_write_tokens")) or 0)
     long_context = incoming > 272000
     amount = ((incoming - cached - writes) * .10 + cached * .01 + writes * .125) * (2 if long_context else 1)
     return round((amount + outgoing * .50 * (1.5 if long_context else 1)) / 1_000_000, 10)

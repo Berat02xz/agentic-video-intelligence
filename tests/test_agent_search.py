@@ -272,6 +272,38 @@ class AgentSearchTests(unittest.TestCase):
                 self.assertEqual(hits["total"], 1)
                 self.assertEqual(hits["scenes"][0]["scene_id"], scene_id)
 
+    def test_canonical_stems_keep_precision_and_doubled_consonants(self):
+        raw, frames = [], []
+        samples = [
+            ("scene_0001", "People dodge incoming debris"),
+            ("scene_0002", "Suburban houses line the road"),
+            ("scene_0003", "Athletes run laps"),
+            ("scene_0004", "Students sit quietly"),
+            ("scene_0005", "Drivers care for the vehicle"),
+            ("scene_0006", "Crowds hate the delay"),
+            ("scene_0007", "A cartoon doge appears"),
+        ]
+        for index, (scene_id, summary) in enumerate(samples):
+            raw.append({"scene_id": scene_id, "start_time": index, "end_time": index + 1})
+            frames.append({"status": "completed", "source": {"scene_id": scene_id},
+                           "analysis": {"visual_summary": summary, "setting": "Room", "characters": []}})
+        (self.folder / "scenes.json").write_text(json.dumps({"scenes": raw}))
+        (self.folder / "analysis/scenes_analysis.json").write_text(json.dumps({"frames": frames}))
+        evidence = VideoEvidence(self.folder)
+        matches = {
+            "dodge": "scene_0001", "dodging": "scene_0001", "dodges": "scene_0001", "dodged": "scene_0001",
+            "house": "scene_0002", "houses": "scene_0002",
+            "run": "scene_0003", "running": "scene_0003",
+            "sit": "scene_0004", "sitting": "scene_0004",
+        }
+        for query, scene_id in matches.items():
+            with self.subTest(query=query):
+                hits = evidence.call("search_video_segments", {"query": query, "offset": 0, "limit": 10})
+                self.assertEqual([scene["scene_id"] for scene in hits["scenes"]], [scene_id])
+        for query in ("car", "hat", "dog", "setting", "object", "action", "man"):
+            with self.subTest(query=query):
+                self.assertEqual(evidence.call("search_video_segments", {"query": query, "offset": 0, "limit": 10})["total"], 0)
+
     def test_search_filters_filler_words_and_prefers_rare_terms(self):
         path = self.folder / "analysis/scenes_analysis.json"
         frames = json.loads(path.read_text())["frames"]
