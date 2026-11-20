@@ -21,6 +21,60 @@ def word_variants(word: str) -> tuple[str, ...]:
     return tuple(variants)
 
 
+def searchable_parts(analysis, dialogue, include_dialogue: bool) -> list[str]:
+    """Collect allowed retrieval text values; JSON keys and withheld fields stay out of search."""
+    parts: list[str] = []
+    if analysis:
+        summary = analysis.get("visual_summary")
+        if isinstance(summary, str) and summary:
+            parts.append(summary)
+        setting = analysis.get("setting")
+        if isinstance(setting, str) and setting:
+            parts.append(setting)
+        for key in ("objects", "subjects", "visible_actions", "character_actions"):
+            for item in analysis.get(key) or []:
+                if isinstance(item, str) and item:
+                    parts.append(item)
+    if include_dialogue:
+        for segment in dialogue or []:
+            if isinstance(segment, dict):
+                text = segment.get("text")
+                if isinstance(text, str) and text:
+                    parts.append(text)
+    return parts
+
+
+def tokenized_search_text(parts: list[str]) -> str:
+    return " ".join(re.findall(r"\w+", " ".join(parts).casefold()))
+
+
+def variant_forms(variants: tuple[str, ...]) -> set[str]:
+    forms = set(variants)
+    for variant in variants:
+        forms.update(word_variants(variant))
+    return forms
+
+
+def token_matches_variants(token: str, variants: tuple[str, ...]) -> bool:
+    return bool(variant_forms(word_variants(token)) & variant_forms(variants))
+
+
+def any_variant_matches_text(search_text: str, variants: tuple[str, ...]) -> bool:
+    return any(token_matches_variants(token, variants) for token in search_text.split())
+
+
+def phrase_present(text: str, phrase: str) -> bool:
+    phrase_tokens = phrase.split()
+    text_tokens = text.split()
+    if not phrase_tokens or len(text_tokens) < len(phrase_tokens):
+        return False
+    width = len(phrase_tokens)
+    return any(
+        all(token_matches_variants(text_tokens[index + offset], word_variants(phrase_tokens[offset])) for offset in range(width))
+        for index in range(len(text_tokens) - width + 1)
+    )
+
+
 def visual_evidence(analysis):
     """Project saved analysis onto the fields authorized for agent retrieval."""
     if not isinstance(analysis, dict):
@@ -133,17 +187,20 @@ class VideoEvidence:
             texts = []
             for scene in scenes:
                 analysis = scene["analysis"] or {}
-                action_text = json.dumps([analysis.get("visual_summary", ""), analysis.get("visible_actions", [])], ensure_ascii=False).casefold()
-                full_text = json.dumps([scene["analysis"], scene["dialogue"] if arguments["include_dialogue"] else []], ensure_ascii=False).casefold()
-                texts.append((scene, full_text, action_text))
-            df = {word: sum(any(v in full for v in variants[word]) for _, full, _ in texts) for word in words}
+                include_dialogue = arguments["include_dialogue"]
+                full_text = tokenized_search_text(searchable_parts(analysis, scene["dialogue"], include_dialogue))
+                action_only = tokenized_search_text(searchable_parts(
+                    {"visual_summary": analysis.get("visual_summary", ""), "visible_actions": analysis.get("visible_actions", [])},
+                    [], False))
+                texts.append((scene, full_text, action_only))
+            df = {word: sum(any_variant_matches_text(full, variants[word]) for _, full, _ in texts) for word in words}
             ranked = []
             for scene, full, action_text in texts:
-                matched = [word for word in words if any(v in full for v in variants[word])]
+                matched = [word for word in words if any_variant_matches_text(full, variants[word])]
                 if matched:
                     idf_score = sum(1.0 / (1.0 + df[word]) for word in matched)
-                    action_bonus = sum(0.5 for word in matched if any(v in action_text for v in variants[word]))
-                    phrase_bonus = 2.0 if phrase and len(words) > 1 and phrase in full else 0.0
+                    action_bonus = sum(0.5 for word in matched if any_variant_matches_text(action_text, variants[word]))
+                    phrase_bonus = 2.0 if len(words) > 1 and phrase_present(full, phrase) else 0.0
                     ranked.append((len(matched) * 10.0 + idf_score + action_bonus + phrase_bonus, scene))
             scenes = [s for _, s in sorted(ranked, key=lambda item: (-item[0], item[1]["start_time"]))]
         offset, limit = arguments["offset"], arguments["limit"]

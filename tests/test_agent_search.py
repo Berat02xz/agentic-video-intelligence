@@ -17,8 +17,9 @@ from postprocess.serve import ViewerHandler
 from postprocess.search_history import SearchMetrics, request_history
 
 
-def response(output):
-    return SimpleNamespace(model_dump=lambda **_: {"status": "completed", "output": output, "usage": {"input_tokens": 10, "output_tokens": 5}})
+def response(output, usage=None):
+    payload = usage or {"input_tokens": 10, "output_tokens": 5}
+    return SimpleNamespace(model_dump=lambda **_: {"status": "completed", "output": output, "usage": payload})
 
 
 def call(name="get_video_scenes", arguments=None):
@@ -196,6 +197,40 @@ class AgentSearchTests(unittest.TestCase):
         client.responses.create.return_value = SimpleNamespace(model_dump=lambda **_: {"status": "incomplete", "output": []})
         with self.assertRaisesRegex(ValueError, "could not complete"):
             search(self.folder, "question", None, 0, client=client)
+
+    def test_keyword_search_ignores_field_names_and_uses_word_boundaries(self):
+        path = self.folder / "analysis/scenes_analysis.json"
+        frames = json.loads(path.read_text())["frames"]
+        frames[0]["analysis"].update({
+            "visual_summary": "A woman walks through the kitchen",
+            "setting": "Kitchen",
+            "objects": ["teapot"],
+            "subjects": ["woman"],
+            "visible_actions": ["walking"],
+        })
+        frames[1]["analysis"].update({
+            "visual_summary": "A man sits at a desk",
+            "setting": "Office",
+            "objects": [],
+            "subjects": ["man"],
+            "visible_actions": ["sitting"],
+        })
+        frames[2]["analysis"].update({
+            "visual_summary": "An empty hallway",
+            "setting": "Hallway",
+            "objects": [],
+            "subjects": [],
+            "visible_actions": [],
+        })
+        path.write_text(json.dumps({"frames": frames}))
+        evidence = VideoEvidence(self.folder)
+        for generic in ("setting", "object", "action"):
+            self.assertEqual(evidence.call("search_video_segments", {"query": generic, "offset": 0, "limit": 10})["total"], 0,
+                             f"field name {generic!r} should not match every scene")
+        self.assertEqual(evidence.call("search_video_segments", {"query": "man", "offset": 0, "limit": 10})["total"], 1)
+        self.assertEqual(evidence.call("search_video_segments", {"query": "man", "offset": 0, "limit": 10})["scenes"][0]["scene_id"], "scene_0002")
+        self.assertEqual(evidence.call("search_video_segments", {"query": "woman", "offset": 0, "limit": 10})["total"], 1)
+        self.assertEqual(evidence.call("search_video_segments", {"query": "woman", "offset": 0, "limit": 10})["scenes"][0]["scene_id"], "scene_0001")
 
     def test_search_filters_filler_words_and_prefers_rare_terms(self):
         path = self.folder / "analysis/scenes_analysis.json"
