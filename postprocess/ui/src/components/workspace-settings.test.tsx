@@ -5,6 +5,12 @@ import { WorkspaceSettings, type StatusPreview } from "@/components/workspace-se
 
 describe("admin tools", () => {
   it("shows flex pricing and the status preview select with progress", () => {
+    if (!window.matchMedia) {
+      Object.defineProperty(window, "matchMedia", {
+        writable: true,
+        value: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+      })
+    }
     const onTier = vi.fn()
     const onProgress = vi.fn()
     function Harness() {

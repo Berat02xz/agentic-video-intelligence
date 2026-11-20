@@ -4,6 +4,12 @@ import json
 import re
 from pathlib import Path
 
+STOP_WORDS = frozenset({
+    "a", "an", "and", "are", "at", "clip", "clips", "for", "in", "is", "it",
+    "moment", "moments", "of", "on", "or", "part", "scene", "scenes", "the",
+    "time", "to", "video", "videos", "where", "when", "with",
+})
+
 
 def visual_evidence(analysis):
     """Project saved analysis onto the fields authorized for agent retrieval."""
@@ -109,13 +115,22 @@ class VideoEvidence:
             return {"scenes": [self.project(scene, arguments["include_dialogue"]) for scene in self.scenes[max(0, index - n):index + n + 1]]}
         scenes = self.scenes
         if name == "search_video_segments":
-            words = set(re.findall(r"\w+", arguments["query"].casefold()))
+            raw_words = set(re.findall(r"\w+", arguments["query"].casefold()))
+            content_words = raw_words - STOP_WORDS
+            words = content_words or raw_words
+            phrase = " ".join(re.findall(r"\w+", arguments["query"].casefold()))
+            texts = [
+                (scene, json.dumps([scene["analysis"], scene["dialogue"] if arguments["include_dialogue"] else []], ensure_ascii=False).casefold())
+                for scene in scenes
+            ]
+            df = {word: sum(word in text for _, text in texts) for word in words}
             ranked = []
-            for scene in scenes:
-                text = json.dumps([scene["analysis"], scene["dialogue"] if arguments["include_dialogue"] else []], ensure_ascii=False).casefold()
-                score = sum(word in text for word in words)
-                if score:
-                    ranked.append((score, scene))
+            for scene, text in texts:
+                matched = [word for word in words if word in text]
+                if matched:
+                    idf_score = sum(1.0 / (1.0 + df[word]) for word in matched)
+                    phrase_bonus = 2.0 if phrase and len(words) > 1 and phrase in text else 0.0
+                    ranked.append((len(matched) * 10.0 + idf_score + phrase_bonus, scene))
             scenes = [s for _, s in sorted(ranked, key=lambda item: (-item[0], item[1]["start_time"]))]
         offset, limit = arguments["offset"], arguments["limit"]
         page = scenes[offset:offset + limit]

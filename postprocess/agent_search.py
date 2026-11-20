@@ -37,11 +37,13 @@ Use list_videos for exact duration. Browse ending scenes when an event is meant.
 For requests to find/show scenes return kind=scenes, and the matching scene_ids.
 For questions return kind=answer with concise plain text and exact scene_ID references
 inline, e.g. scene_0001. Do not use Markdown links, HTML, or invented citations.
-Search uses OR keywords, not vector search. Try synonyms or browse chronological
-summaries for semantic questions. Return up to 10 best matching scenes, even when
-the user says 'all'. Do not attempt exhaustive enumeration. Start with one ranked
-page of 10; retrieve another page or context only when needed to answer accurately.
-Stop once you have sufficient strong matches. Say 'top matches', never claim completeness.
+Search uses OR keywords, not vector search. Run up to 3 parallel synonym queries in round 1
+using specific visual nouns, objects, settings or actions (never generic words like
+'scene', 'moment', 'video', 'time'). Browse chronological summaries only if keyword
+searches miss. Return up to 10 best matching scenes, even when the user says 'all'. Do not
+attempt exhaustive enumeration. Start with one ranked page of 10; retrieve another page or
+context only when needed to answer accurately. Stop and answer as soon as you have strong
+matches. Say 'top matches', never claim completeness.
 Inspect details when summaries are insufficient. Distinguish missing visual analysis
 from absence of an event. Only cite or select scene IDs actually retrieved by tools.
 Use only scene IDs/times, evidence availability, visual_summary, setting, objects,
@@ -100,9 +102,9 @@ def search(folder: Path, question: str, current_scene_id: str | None, playback_t
             model_started = time.monotonic()
             try:
                 response = client.responses.create(model=model, reasoning={"effort": "none"}, store=False,
-                    instructions=PROMPT, input=inputs, tools=tools, parallel_tool_calls=False,
-                    tool_choice="required" if turn == 0 else "auto", max_output_tokens=1600,
-                    text={"format": FORMAT})
+                    instructions=PROMPT, input=inputs, tools=tools, parallel_tool_calls=True,
+                    tool_choice="required" if turn == 0 else "none" if (turn == MAX_ROUNDS - 1 and seen) else "auto",
+                    max_output_tokens=1600, text={"format": FORMAT})
             except Exception:
                 measured.update(status="failed", seconds=round(time.monotonic() - model_started, 3))
                 raise

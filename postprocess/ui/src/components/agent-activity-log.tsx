@@ -2,8 +2,8 @@ import { Check, ChevronDown, Circle, Wrench } from "lucide-react"
 import type { AgentEvent } from "@/hooks/use-agent-search"
 
 export function AgentActivityLog({ events, active }: { events: AgentEvent[]; active: boolean }) {
-  // Pair start/result events so each tool appears once, with expandable arguments.
-  const rows = events.filter(event => event.phase !== "tool_result")
+  // Pair start/result events and show only the latest step, replacing earlier logs.
+  const rows = events.filter(event => event.phase !== "tool_result").slice(-1)
   return <ol className="agent-activity-log" role="list" aria-label="Agent activity history">
     {rows.map((event, index) => {
       const result = event.phase === "tool" ? events.find(item => item.phase === "tool_result" && item.call_id === event.call_id) : undefined

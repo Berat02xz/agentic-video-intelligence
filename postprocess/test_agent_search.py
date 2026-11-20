@@ -197,6 +197,16 @@ class AgentSearchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "could not complete"):
             search(self.folder, "question", None, 0, client=client)
 
+    def test_search_filters_filler_words_and_prefers_rare_terms(self):
+        path = self.folder / "analysis/scenes_analysis.json"
+        frames = json.loads(path.read_text())["frames"]
+        frames[0]["analysis"]["visual_summary"] = "People talk during the time in this scene."
+        frames[1]["analysis"]["visual_summary"] = "Another quiet time in the hallway."
+        frames[2]["analysis"]["visual_summary"] = "Neo dodges a bullet on the rooftop."
+        path.write_text(json.dumps({"frames": frames}))
+        result = VideoEvidence(self.folder).call("search_video_segments", {"query": "bullet time scene", "offset": 0, "limit": 10})
+        self.assertEqual([s["scene_id"] for s in result["scenes"]], ["scene_0003"])
+
     def test_http_stream_delivers_progress_before_completion(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), partial(ViewerHandler, data_dir=self.root))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
