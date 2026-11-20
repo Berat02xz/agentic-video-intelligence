@@ -38,7 +38,8 @@ export const SiteHeader = memo(function SiteHeader({ videos, videoId, onVideo, o
   const showJob = Boolean(job && dismissed !== statusKey && (preview !== undefined || ["queued", "running", "failed", "interrupted", "partial"].includes(job.status)))
   const showProgress = Boolean(loading || transfer || starting || showJob)
   const running = Boolean(loading || transfer || starting || (showJob && job && ["queued", "running"].includes(job.status)))
-  const statusLabel = transfer ? "Uploading video" : starting ? "Starting processing…" : job?.connection_lost ? "Reconnecting…" : job?.status === "failed" ? "Processing paused" : job?.status === "interrupted" ? "Resume processing" : job?.status === "partial" ? "Context needs attention" : job?.label || ""
+  const failureLabel = job?.error_code === "api_key_expired" ? "API key expired" : job?.error_code === "api_key_rejected" ? "API key rejected" : job?.error_code === "api_key_missing" ? "API key needed" : "Processing paused"
+  const statusLabel = transfer ? "Uploading video" : starting ? "Starting processing…" : job?.connection_lost ? "Reconnecting…" : job?.status === "failed" ? failureLabel : job?.status === "interrupted" ? "Resume processing" : job?.status === "partial" ? "Context needs attention" : job?.label || ""
   const fraction = transfer ? transfer.progress : job?.progress ?? null
   const detail = transfer ? transfer.progress == null ? "" : `${Math.round(transfer.progress * 100)}%`
     : ["waiting", "completed"].includes(job?.status || "") ? ""
@@ -48,6 +49,10 @@ export const SiteHeader = memo(function SiteHeader({ videos, videoId, onVideo, o
     : job?.total && job.phase !== "ready" ? `${Math.round(job.done || 0)} / ${Math.round(job.total)}` : ""
   const count = job?.phase === "transcription" && job.transcript_count != null ? `${job.transcript_count} transcripts`
     : job && ["scenes", "frames"].includes(job.phase) && job.scene_count != null ? `${job.scene_count} scenes` : ""
+  const api = !loading && !transfer && job && (job.phase === "analysis" || job.stage === "analysis") ? {
+    requests_sent: job.requests_sent ?? null, responses_received: job.responses_received ?? null,
+    estimated_cost_usd: job.estimated_cost_usd ?? null,
+  } : undefined
   const blocksPlayback = Boolean(transfer || starting || (showJob && job && ["queued", "running"].includes(job.status)))
   useEffect(() => { onActivityChange?.(blocksPlayback); return () => onActivityChange?.(false) }, [blocksPlayback, onActivityChange])
   function closePicker() { setOpen(false); setEditing(false) }
@@ -85,12 +90,16 @@ export const SiteHeader = memo(function SiteHeader({ videos, videoId, onVideo, o
     finally { setBusy(false) }
   }
   const activity: WorkspaceActivity | null = showProgress ? {
+    videoId, faces: job?.face_previews, characterCount: job?.character_count,
     phase: loading ? "queued" : transfer ? "upload" : starting ? "queued" : job?.phase || "queued",
     label: loading ? "Opening project…" : statusLabel,
-    count: loading || transfer || starting ? "" : count, detail: loading || starting ? "" : detail,
+    count: loading || transfer || starting || !running ? "" : count, detail: loading || starting || !running || api ? "" : detail,
     progress: loading || starting ? null : fraction, running,
     complete: ["completed", "waiting"].includes(job?.status || "") && !loading && !transfer && !starting,
     preview: preview !== undefined, onDismiss: () => setDismissed(statusKey),
+    message: job?.status === "failed" ? job.message : undefined,
+    api,
+    done: job?.done ?? undefined, sceneCount: job?.scene_count,
   } : null
   const projectPicker = <div className="project-picker" ref={picker}>
       <div className="project-pill" data-open={open}>

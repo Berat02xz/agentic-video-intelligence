@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { UserRound } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { mediaUrl, scenePeople, type Scene, type ScenePerson } from "@/lib/video"
+import { mediaUrl, previewUrl, scenePeople, type Scene, type ScenePerson } from "@/lib/video"
 
 interface IdentityProps {
   person: ScenePerson; scene: Scene; videoId: string; references: Map<string, string>
@@ -18,18 +18,21 @@ export function CharacterPortrait({ person, scene, videoId, references, loading 
   const reference = person.characterId ? references.get(person.characterId) : undefined
   const referenceSrc = mediaUrl(videoId, reference)
   const useReference = Boolean(referenceSrc && !failedSources.includes(referenceSrc))
-  const src = useReference ? referenceSrc : mediaUrl(videoId, person.face ? scene.source.frame_path : undefined)
+  const referencePreview = previewUrl(videoId, reference, "avatar-112")
+  const cropPreview = person.face && previewUrl(videoId, scene.source.frame_path, "crop-112", person.face.bbox)
+  const src = useReference ? referencePreview && !failedSources.includes(referencePreview) ? referencePreview : referenceSrc
+    : cropPreview && !failedSources.includes(cropPreview) ? cropPreview : mediaUrl(videoId, person.face ? scene.source.frame_path : undefined)
   const label = person.characterId?.replace("character_", "Character ") || "Unidentified"
   let crop
-  if (!useReference && person.face && size.width && size.height) {
+  if (!useReference && src !== cropPreview && person.face && size.width && size.height) {
     const [x, y, width, height] = person.face.bbox
     const side = Math.max(width, height, 1) * 1.35
     crop = { width: `${size.width / side * 100}%`, height: `${size.height / side * 100}%`,
       left: `${-(x - (side - width) / 2) / side * 100}%`, top: `${-(y - (side - height) / 2) / side * 100}%` }
   }
-  return <span className="character-portrait">{src && !failedSources.includes(src) ? <img key={src} src={src} alt={label} style={crop} loading={loading} draggable={false}
-    className={useReference ? "reference-portrait" : "frame-portrait"} onError={() => setFailedSources(previous => [...previous, src])}
-    onLoad={event => setSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} /> : <UserRound />}</span>
+  return <span className="character-portrait">{src && !failedSources.includes(src) ? <img key={src} src={src} alt={label} style={crop} loading={loading} decoding="async" draggable={false} width={112} height={112}
+    className={useReference || src === cropPreview ? "reference-portrait" : "frame-portrait"} onError={() => setFailedSources(previous => [...previous, src])}
+    onLoad={event => { if (!useReference && src !== cropPreview) setSize({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight }) }} /> : <UserRound />}</span>
 }
 
 /** Assigned identities use saved portraits; unknown faces use their actual frame crop. */

@@ -26,6 +26,34 @@ PHASES = {"queued", "inspection", "scenes", "frames", "faces", "audio", "transcr
 LABELS = {"queued": "Waiting to start", "inspection": "Inspecting video", "scenes": "Finding scenes",
           "frames": "Extracting frames", "faces": "Matching characters", "audio": "Preparing audio",
           "transcription": "Transcribing speech", "analysis": "Analyzing scenes", "saving": "Saving context", "ready": "Ready"}
+FACE_PREVIEW_LIMIT = 24
+
+
+def analysis_environment() -> dict:
+    """Workspace actions use their own project's settings instead of unrelated parent keys."""
+    from dotenv import dotenv_values
+    environment = os.environ.copy()
+    values = dotenv_values(PROJECT_ROOT / ".env", interpolate=False)
+    for name in ("OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL"):
+        if values.get(name) is not None:
+            environment[name] = values[name]
+    return environment
+
+
+def face_previews(folder: Path, characters: list) -> list[dict]:
+    """Expose only saved public crops; embeddings and frame queries stay private."""
+    result = {}
+    for item in characters[-FACE_PREVIEW_LIMIT:]:
+        if not isinstance(item, dict):
+            continue
+        identifier = item.get("character_id")
+        if not isinstance(identifier, str) or not re.fullmatch(r"character_\d{3,9}", identifier):
+            continue
+        relative = f"faces/{identifier}.jpg"
+        path = folder / relative
+        if item.get("reference_path") == relative and path.is_file() and path.resolve().is_relative_to(folder.resolve()):
+            result[identifier] = {"character_id": identifier, "reference_path": relative}
+    return list(result.values())
 
 
 def read_record(folder: Path, name: str) -> dict:
@@ -109,6 +137,8 @@ def public_status(folder: Path) -> dict | None:
               "message": state.get("message", ""), "updated_at": state.get("updated_at"),
               "completed_phases": [item for item in state.get("completed_phases", []) if item in PHASES],
               "done": None, "total": None, "progress": None}
+    if state.get("error_code") in {"api_key_expired", "api_key_rejected", "api_key_missing"}:
+        result["error_code"] = state["error_code"]
     result.update(stage=state.get("stage"), next_stage=upcoming,
                   action_label=ACTIONS.get(upcoming),
                   label=FINISHED.get(state.get("stage"), LABELS[phase]) if state["status"] == "waiting" else LABELS[phase])
@@ -121,6 +151,20 @@ def public_status(folder: Path) -> dict | None:
         count = state.get(key)
         if type(count) is int and count >= 0:
             result[key] = count
+    if phase == "faces":
+        previews = state.get("face_previews")
+        result["face_previews"] = face_previews(folder, previews) if isinstance(previews, list) else []
+        count = state.get("character_count")
+        if type(count) is int and count >= 0:
+            result["character_count"] = count
+    if state.get("stage") == "analysis" or phase == "analysis":
+        for key in ("requests_sent", "responses_received"):
+            value = state.get(key)
+            if type(value) is int and value >= 0:
+                result[key] = value
+        cost = state.get("estimated_cost_usd")
+        if cost is None or (type(cost) in {int, float} and math.isfinite(cost) and cost >= 0):
+            result["estimated_cost_usd"] = cost
     return result
 
 
@@ -129,6 +173,12 @@ class Progress:
         self.folder, self.state = folder, state
         self.duration, self.cached = 0.0, 0
         self.last_write = 0.0
+        if state.get("stage") == "faces":
+            characters = read_record(folder, "characters.json").get("characters")
+            if isinstance(characters, list):
+                state.update(face_previews=face_previews(folder, characters), character_count=len(characters))
+        elif state.get("stage") == "analysis":
+            state.update(requests_sent=0, responses_received=0, estimated_cost_usd=0.0)
 
     def phase(self, phase: str):
         previous = self.state.get("phase")
@@ -143,6 +193,27 @@ class Progress:
 
     def consume(self, line: str):
         before = dict(self.state)
+        new_character = False
+        api_metrics = False
+        if "API_METRICS " in line:
+            try:
+                metrics = json.loads(line.split("API_METRICS ", 1)[1])
+                sent, received, cost = metrics["requests_sent"], metrics["responses_received"], metrics["estimated_cost_usd"]
+                if (type(sent) is int and type(received) is int and 0 <= received <= sent
+                        and (cost is None or (type(cost) in {int, float} and math.isfinite(cost) and cost >= 0))):
+                    self.state.update(requests_sent=sent, responses_received=received, estimated_cost_usd=cost)
+                    api_metrics = True
+            except (ValueError, KeyError, TypeError):
+                pass
+        if match := re.search(r"Saved new character: (character_\d{3,9})\b", line):
+            self.phase("faces")
+            identifier = match[1]
+            preview = face_previews(self.folder, [{"character_id": identifier, "reference_path": f"faces/{identifier}.jpg"}])
+            if preview:
+                previous = self.state.get("face_previews", [])
+                self.state["face_previews"] = [item for item in previous if item["character_id"] != identifier][-FACE_PREVIEW_LIMIT + 1:] + preview
+                self.state["character_count"] = max(self.state.get("character_count", 0), int(identifier.removeprefix("character_")))
+                new_character = True
         if match := re.search(r"Video: ([\d.]+)s", line):
             self.duration = float(match[1])
         if match := re.search(r"Detected:\s*(\d+)", line):
@@ -159,6 +230,8 @@ class Progress:
             self.state["scene_count"] = int(match[2])
         elif match := re.search(r"Faces (\d+)/(\d+)", line):
             self.phase("faces"); self.state.update(done=int(match[1]), total=int(match[2]))
+            if count := re.search(r"(\d+) characters in bank", line):
+                self.state["character_count"] = int(count[1])
         elif match := re.search(r"Transcribed through ([\d.]+) seconds", line):
             self.phase("transcription")
             if self.duration > 0:
@@ -176,7 +249,7 @@ class Progress:
             self.state["done"] = min(self.state["total"], (self.state.get("done") or 0) + 1)
         if "No audio track" in line or "Skipping transcription:" in line:
             self.state["message"] = "No speech track" if "no_audio" in line or "No audio track" in line else "Speech step skipped"
-        if before != self.state and (before.get("phase") != self.state["phase"] or time.monotonic() - self.last_write >= .2):
+        if before != self.state and (api_metrics or new_character or before.get("phase") != self.state["phase"] or time.monotonic() - self.last_write >= .2):
             write_status(self.folder, self.state)
             self.last_write = time.monotonic()
 
@@ -230,13 +303,47 @@ class ProcessingJobs:
     def run_command(command: list[str], folder: Path, progress: Progress) -> int:
         # Arguments are fixed server-side and passed without a shell. Raw logs stay local.
         with (folder / "ingestion.log").open("a", encoding="utf-8") as log:
+            environment = None
+            if "process.analyze_frames" in command:
+                from openai import OpenAI, APIStatusError, APIConnectionError
+                from process.openai_client import api_error
+                environment = analysis_environment()
+                key = environment.get("OPENAI_API_KEY", "").strip()
+                failure = ""
+                if not key or key == "your_api_key_here":
+                    failure = "Set OPENAI_API_KEY in the project .env file before retrying."
+                else:
+                    # Reject bad credentials before resizing an entire movie. This metadata
+                    # request generates no analysis; restricted model-read scopes may proceed.
+                    try:
+                        with OpenAI(api_key=key, base_url=environment.get("OPENAI_BASE_URL") or None, timeout=10, max_retries=0) as client:
+                            client.models.retrieve(environment.get("OPENAI_MODEL") or "gpt-6-luna")
+                    except APIStatusError as error:
+                        if error.status_code == 401:
+                            failure = api_error(error)[0]
+                    except APIConnectionError:
+                        pass  # The analysis CLI retains its normal bounded network retries.
+                if failure:
+                    log.write(failure + "\n"); log.flush()
+                    if "expired" in failure:
+                        progress.state["error_code"] = "api_key_expired"
+                    else:
+                        progress.state["error_code"] = "api_key_rejected" if key else "api_key_missing"
+                    progress.state["message"] = failure
+                    return 1
             with subprocess.Popen(command, cwd=PROJECT_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                   text=True, encoding="utf-8", errors="replace", bufsize=1,
+                                  env=environment,
                                   creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0) as child:
                 for line in child.stdout:
                     log.write(line); log.flush(); progress.consume(line)
-                    if "OPENAI_API_KEY" in line:
-                        progress.state["message"] = "Analysis needs an API key configured on the local server."
+                    if "OpenAI HTTP 401" in line:
+                        expired = "expired" in line.lower()
+                        progress.state["error_code"] = "api_key_expired" if expired else "api_key_rejected"
+                        progress.state["message"] = "The OpenAI API key has expired. Update the project .env file, then retry." if expired else "OpenAI rejected the API key. Update the project .env file, then retry."
+                    elif "OPENAI_API_KEY" in line:
+                        progress.state["message"] = "Analysis needs OPENAI_API_KEY configured in the project .env file."
+                        progress.state["error_code"] = "api_key_missing"
                     elif "ModuleNotFoundError" in line:
                         progress.state["message"] = "Processing setup is incomplete. Install the processing dependencies."
                 return child.wait()

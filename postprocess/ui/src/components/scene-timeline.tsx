@@ -7,13 +7,14 @@ import { formatTime, sceneName, type Scene } from "@/lib/video"
 
 type Entry = { scene: Scene; exiting: boolean }
 interface Props {
+  active?: boolean
   scenes: Scene[]; loopSceneId?: string | null; onLoop: (scene: Scene) => void; total: number; searchActive: boolean
   scene?: Scene; time: number; videoId: string; onSelect: (scene: Scene) => void; onSeek: (time: number) => void; onReset: () => void
   player: RefObject<HTMLVideoElement | null>
 }
 
 /** Stable scene keys animate filtering without rebuilding the video player. */
-export const SceneTimeline = memo(function SceneTimeline({ scenes, total, searchActive, scene, time, videoId, loopSceneId, onLoop, onSelect, onSeek, onReset, player }: Props) {
+export const SceneTimeline = memo(function SceneTimeline({ scenes, total, searchActive, scene, time, videoId, loopSceneId, onLoop, onSelect, onSeek, onReset, player, active = true }: Props) {
   const track = useRef<HTMLDivElement>(null)
   const drag = useRef({ startX: 0, moved: false, scrubbing: false })
   const scrollFrame = useRef(0)
@@ -86,12 +87,12 @@ export const SceneTimeline = memo(function SceneTimeline({ scenes, total, search
     }} onWheel={event => { if (!event.ctrlKey && Math.abs(event.deltaY) > Math.abs(event.deltaX)) event.currentTarget.scrollLeft += event.deltaY }}
       onPointerDown={event => { drag.current = { startX: event.clientX, moved: false, scrubbing: event.target instanceof Element && Boolean(event.target.closest("[data-timeline-scene]")) } }} onPointerMove={scrub}>
       {first > 0 && <div aria-hidden="true" style={{ flex: `0 0 ${first * viewport.stride - 8}px` }} />}
-      {entries.slice(first, last).map(({ scene: item, exiting }) => {
+      {entries.slice(first, last).map(({ scene: item, exiting }, index) => {
         return <div key={item.source.scene_id} className="filmstrip-entry" data-exiting={exiting} aria-hidden={exiting || undefined}>
-          <Button variant="ghost" className="filmstrip-scene" data-timeline-scene={item.source.scene_id} data-exiting={exiting} data-looped={item.source.scene_id === loopSceneId}
+          <Button variant="ghost" className="filmstrip-scene scene-tile" data-timeline-scene={item.source.scene_id} data-exiting={exiting} data-looped={item.source.scene_id === loopSceneId}
           aria-hidden={exiting || undefined} disabled={exiting} aria-label={`Jump to ${sceneName(item)}`} title={`${sceneName(item)} / ${formatTime(item.source.scene_start_time)} / Double-click to loop`}
           onDoubleClick={() => { if (!drag.current.moved && !exiting) onLoop(item) }} aria-pressed={item === scene} onClick={event => { if (!drag.current.moved || event.detail === 0) onSelect(item) }}>
-          <SceneThumbnail scene={item} videoId={videoId} eager={searchActive} />
+          <SceneThumbnail scene={item} videoId={videoId} inactive={!active} eager={searchActive || (first + index >= Math.floor(viewport.left / viewport.stride) && first + index < Math.ceil((viewport.left + viewport.width) / viewport.stride))} />
           {item.source.scene_id === loopSceneId && <span className="timeline-loop-label"><Repeat2 />Loop</span>}
           {item === scene && <TimelinePlayhead player={player} scene={item} time={time} />}
           </Button>

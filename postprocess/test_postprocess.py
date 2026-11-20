@@ -60,6 +60,25 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual(headers["Content-Type"], "video/mp4")
         self.assertEqual(headers["Accept-Ranges"], "bytes")
 
+    def test_small_image_response_and_conditional_cache(self):
+        from io import BytesIO
+        from PIL import Image
+        from .previews import preview_relative
+        source = self.root / "example" / "frames" / "preview-test.jpg"
+        source.parent.mkdir(exist_ok=True)
+        Image.new("RGB", (1920, 800), "green").save(source)
+        url = "/data/example/" + preview_relative("frames/preview-test.jpg", "scene-256")
+        status, headers, body = self.request(url)
+        self.assertEqual(status, 200)
+        self.assertIn("max-age=3600", headers["Cache-Control"])
+        self.assertEqual(headers["Content-Type"], "image/jpeg")
+        with Image.open(BytesIO(body)) as image:
+            self.assertEqual(image.width, 256)
+        status, _, body = self.request(url, headers={"If-None-Match": headers["ETag"]})
+        self.assertEqual((status, body), (304, b""))
+        self.assertEqual(self.request(url, method="HEAD")[2], b"")
+        self.assertEqual(self.request(url.replace("scene-256", "scene-999"))[0], 404)
+
     def test_local_frames_are_available_before_api_analysis(self):
         folder = self.root / "prepared"
         folder.mkdir(exist_ok=True)

@@ -50,4 +50,13 @@ describe("character frequency and proximity", () => {
     expect(layout.nodes[0].x).toBe(231)
     expect(layout.nodes[0].y).toBe(layout.height / 2)
   })
+  it("gives frequent characters visibly different sizes across the full count range", () => {
+    const counts = [474, 204, 193, 106, 84, 32, 8, 2, 1]
+    const layout = layoutCharacterWeb({ characters: counts.map((count, index) => ({ id: `c${index}`, label: `Character ${index}`, count })), unidentified: 0, affinities: new Map() }, 1200)
+    expect(layout.nodes[0].size).toBeGreaterThan(170)
+    expect(layout.nodes[1].size).toBeGreaterThan(110)
+    expect(layout.nodes.at(-1)!.size).toBeLessThan(40)
+    expect(new Set(layout.nodes.map(node => node.size)).size).toBe(counts.length)
+    expect(layout.nodes.every((node, index) => !index || node.size < layout.nodes[index - 1].size)).toBe(true)
+  })
 })

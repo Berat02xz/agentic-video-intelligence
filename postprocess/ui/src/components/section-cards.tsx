@@ -1,28 +1,35 @@
-/** Compact statistics from the complete saved snapshot. */
-import { Film, MessageSquareText, ScanFace, Users } from "lucide-react"
-import { Card, CardAction, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { characterIds, formatTime, type Scene } from "@/lib/video"
+import { useMemo } from "react"
+import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { DonutChart, MiniBars, sampleSeries } from "@/components/analysis-visuals"
+import { characterIds, type Scene } from "@/lib/video"
 
 export function SectionCards({ scenes }: { scenes: Scene[] }) {
-  const completed = scenes.filter(scene => scene.status === "completed").length
-  const characters = new Set(scenes.flatMap(characterIds)).size
-  const passages = new Set(scenes.flatMap(scene => scene.source.dialogue_context.map(item => item.segment_id))).size
-  const faces = scenes.flatMap(scene => scene.source.faces)
-  const matched = faces.filter(face => face.character_id).length
+  const metrics = useMemo(() => {
+    const characters = new Map<string, number>(), passages = new Set<string>()
+    let matched = 0, faces = 0
+    for (const scene of scenes) {
+      for (const id of characterIds(scene)) characters.set(id, (characters.get(id) || 0) + 1)
+      for (const passage of scene.source.dialogue_context) passages.add(passage.segment_id)
+      for (const face of scene.source.faces) { faces++; if (face.character_id) matched++ }
+    }
+    return { characters, passages: passages.size, matched, faces,
+      durations: sampleSeries(scenes.map(scene => Math.max(0, scene.source.scene_end_time - scene.source.scene_start_time))),
+      dialogue: sampleSeries(scenes.map(scene => scene.source.dialogue_context.length)) }
+  }, [scenes])
   const items = [
-    { label: "Scenes", value: scenes.length, icon: Film, detail: `${completed}/${scenes.length} analyzed / ${formatTime(scenes.at(-1)?.source.scene_end_time || 0)}` },
-    { label: "Characters", value: characters, icon: Users, detail: "Distinct anonymous character IDs" },
-    { label: "Transcript passages", value: passages, icon: MessageSquareText, detail: "Unique passages across scenes" },
-    { label: "Matched faces", value: faces.length ? `${Math.round(matched / faces.length * 100)}%` : "—", icon: ScanFace, detail: `${matched} of ${faces.length} saved detections` },
+    { label: "Scenes", value: scenes.length, chart: <MiniBars values={metrics.durations} label="Scene lengths across the video" /> },
+    { label: "Characters", value: metrics.characters.size, chart: <MiniBars values={[...metrics.characters.values()].sort((a, b) => b - a)} label="Character appearances by scene" /> },
+    { label: "Transcript passages", value: metrics.passages, chart: <MiniBars values={metrics.dialogue} label="Dialogue activity across the video" /> },
+    { label: "Matched faces", value: metrics.faces ? `${Math.round(metrics.matched / metrics.faces * 100)}%` : "—",
+      chart: <DonutChart label={`${metrics.matched} of ${metrics.faces} faces matched`} slices={[
+        { label: "Matched", value: metrics.matched, color: "var(--primary)" },
+        { label: "Unidentified", value: metrics.faces - metrics.matched, color: "#ffffff20" },
+      ]} /> },
   ]
   return <div aria-label="Analysis statistics" className="overview-statistics">
-    {items.map(item => <Card className="stat-card" key={item.label}>
-      <CardHeader><CardDescription>{item.label}</CardDescription>
-        <CardTitle className="text-2xl font-semibold tabular-nums @[250px]/card:text-3xl">{item.value}</CardTitle>
-        <span className="stat-detail">{item.detail}</span>
-        <CardAction><item.icon className="size-4 text-muted-foreground" /></CardAction>
-      </CardHeader>
-    </Card>)}
+    {items.map(item => <Card className="stat-card" key={item.label}><CardHeader>
+      <div><CardDescription>{item.label}</CardDescription><CardTitle className="tabular-nums">{item.value}</CardTitle></div>
+      <div className="stat-visual">{item.chart}</div>
+    </CardHeader></Card>)}
   </div>
 }
-

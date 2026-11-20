@@ -13,7 +13,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from filelock import FileLock, Timeout
-from openai import OpenAIError
+from openai import APIStatusError, OpenAIError
 
 from preprocessing.storage import file_hash, load_json, save_json
 
@@ -260,11 +260,24 @@ def publish_results(folder: Path, items: list[dict], pending_ids: set | None = N
 def run_immediate(client, items: list[dict], folder: Path, settings: Settings, *, service_tier: str = "standard") -> None:
     """Process sequentially. Flex keeps the same schema and adds capacity retries."""
     mode = "flex" if service_tier == "flex" else "immediate"
+    sent = received = 0
+    estimated_cost = 0.0
+
+    def metrics():
+        LOGGER.info("API_METRICS %s", json.dumps({"requests_sent": sent, "responses_received": received,
+                    "estimated_cost_usd": round(estimated_cost, 8) if estimated_cost is not None else None}, allow_nan=False))
+
+    metrics()
     for index, item in enumerate(items, start=1):
         LOGGER.info("Analyzing frame %d/%d (%s): %s", index, len(items), mode, item["source"]["scene_id"])
+        sent += 1
+        metrics()
         try:
             body = create_response(client, item, folder, settings, service_tier).model_dump(mode="json")
         except OpenAIError as exception:
+            if isinstance(exception, APIStatusError):
+                received += 1
+            metrics()
             error, fatal = api_error(exception)
             save_result(folder, item, settings, mode, error=error)
             if service_tier == "flex" and resource_unavailable(exception):
@@ -275,6 +288,10 @@ def run_immediate(client, items: list[dict], folder: Path, settings: Settings, *
             if fatal:
                 raise RuntimeError(error) from None
         else:
+            received += 1
+            cost = estimate_cost(body["usage"], settings.model, mode) if isinstance(body.get("usage"), dict) else None
+            estimated_cost = estimated_cost + cost if estimated_cost is not None and cost is not None else None
+            metrics()
             save_result(folder, item, settings, mode, body=body)
 
 

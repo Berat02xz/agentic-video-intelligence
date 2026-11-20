@@ -86,13 +86,21 @@ export interface Video {
   processing?: ProcessingStatus | null
 }
 
-export interface ProcessingStatus {
+export interface FacePreview { character_id: string; reference_path: string }
+
+export interface ApiRequestStats {
+  requests_sent: number | null; responses_received: number | null; estimated_cost_usd: number | null
+}
+
+export interface ProcessingStatus extends Partial<ApiRequestStats> {
   status: "not_started" | "waiting" | "queued" | "running" | "completed" | "partial" | "failed" | "interrupted"
   phase: string; label: string; message?: string; progress: number | null
+  error_code?: "api_key_expired" | "api_key_rejected" | "api_key_missing"
   done?: number | null; total?: number | null; completed_phases?: string[]; updated_at?: string
   connection_lost?: boolean
   stage?: string | null; next_stage?: string | null; action_label?: string | null
   scene_count?: number; transcript_count?: number
+  character_count?: number; face_previews?: FacePreview[]
 }
 
 /** Older servers can save an upload without ever creating a processing job. */
@@ -128,6 +136,16 @@ export function mediaUrl(videoId: string, path: string | null | undefined): stri
   const parts = path.split("/")
   if (parts.some(part => !part || part === "." || part === "..")) return undefined
   return `/data/${encodeURIComponent(videoId)}/${parts.map(encodeURIComponent).join("/")}`
+}
+
+/** Fixed-size display copies; originals remain available for inspection and analysis. */
+export function previewUrl(videoId: string, path: string | null | undefined, kind: "scene-128" | "scene-256" | "avatar-112" | "crop-112", bbox?: Face["bbox"]) {
+  if (!path || !mediaUrl(videoId, path)) return undefined
+  const prefix = ["analysis/optimized_frames/", "frames/", "faces/"].find(prefix => path.startsWith(prefix))
+  if (!prefix || !path.endsWith(".jpg") || path.includes("/.preview/")) return undefined
+  if (kind === "crop-112" && (!bbox || bbox.length !== 4 || bbox.some(value => !Number.isFinite(value) || value < 0 || value > 999999) || bbox[2] < 1 || bbox[3] < 1)) return undefined
+  const crop = kind === "crop-112" ? `${bbox!.map(value => Math.round(value)).join("-")}/` : ""
+  return mediaUrl(videoId, `${prefix}.preview/v1/${kind}/${crop}${path.slice(prefix.length)}`)
 }
 
 export function prepareScenes(snapshot: Snapshot): Scene[] {
@@ -172,10 +190,14 @@ export function hasUnknown(scene: Scene) {
   return [...scene.source.faces, ...(scene.analysis?.characters || [])].some(face => !face.character_id)
 }
 
-export function formatTime(value: number, precise = false) {
-  if (!Number.isFinite(value) || value < 0) return "00:00"
-  const rounded = Math.round(value * (precise ? 100 : 1)) / (precise ? 100 : 1)
-  return `${Math.floor(rounded / 60).toString().padStart(2, "0")}:${(rounded % 60).toFixed(precise ? 2 : 0).padStart(precise ? 5 : 2, "0")}`
+export function formatTime(value: number, precise = false, showHours = false) {
+  const safe = Number.isFinite(value) && value >= 0 ? value : 0
+  const scale = precise ? 100 : 1
+  const rounded = Math.round(safe * scale) / scale
+  const hours = Math.floor(rounded / 3600)
+  const minutes = Math.floor(rounded / 60) % 60
+  const seconds = (rounded % 60).toFixed(precise ? 2 : 0).padStart(precise ? 5 : 2, "0")
+  return `${hours || showHours ? `${hours.toString().padStart(2, "0")}:` : ""}${minutes.toString().padStart(2, "0")}:${seconds}`
 }
 
 /** Map original-frame pixel boxes into an object-fit:contain image, including its bars. */

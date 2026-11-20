@@ -5,11 +5,13 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { useTimelinePlayback } from "@/hooks/use-timeline-playback"
 import { FaceFrame } from "@/components/face-frame"
+import { SettingsPlaybackControl } from "@/components/settings-playback-control"
 import { formatTime, mediaUrl, type Face, type Scene, type Video } from "@/lib/video"
+import { FullscreenControl } from "@/components/fullscreen-control"
 
 import type { SeekRequest } from "@/lib/playback"
 export type { SeekRequest } from "@/lib/playback"
-export interface PlaybackHosts { play: HTMLElement | null; time: HTMLElement | null; actions: HTMLElement | null }
+export interface PlaybackHosts { play: HTMLElement | null; time: HTMLElement | null; actions: HTMLElement | null; preview?: HTMLElement | null }
 interface Props {
   video: Video
   scenes: Scene[]
@@ -37,11 +39,13 @@ export const VideoPlayer = memo(function VideoPlayer({ video, scenes, timelineSc
   const playback = useTimelinePlayback({ player, scenes: timelineScenes, loopSceneId, mode, autoplay, seekRequest, onMode, onTime })
   const { time, duration, playing, notice } = playback
 
-  const playControl = <Button size="icon-sm" variant="default" className="play-button" aria-label={playing ? "Pause video" : "Play video"} title={playing ? "Pause video" : "Play video"} disabled={!src || !duration} onClick={playback.toggle}>{playing ? <Pause /> : <Play />}</Button>
-  const timeControl = <span className="player-time whitespace-nowrap tabular-nums" aria-label="Playback time">{formatTime(time)} <span className="text-muted-foreground">/ {formatTime(duration)}</span></span>
+  const playControl = <Button type="button" size="icon-sm" variant="default" className="play-button" aria-label={playing ? "Pause video" : "Play video"} title={playing ? "Pause video" : "Play video"} disabled={!src || !duration} onClick={playback.toggle}>{playing ? <Pause /> : <Play />}</Button>
+  const showHours = Math.round(duration) >= 3600
+  const timeControl = <span className="player-time whitespace-nowrap tabular-nums" aria-label="Playback time">{formatTime(time, false, showHours)} <span className="text-muted-foreground">/ {formatTime(duration, false, showHours)}</span></span>
   const secondaryControls = <div className="player-actions">
           <Button size="icon-sm" variant="ghost" aria-label={muted ? "Enable audio" : "Mute audio"} title={muted ? "Enable audio" : "Mute audio"} onClick={() => setMuted(!muted)}>{muted ? <VolumeX /> : <Volume2 />}</Button>
           <Button size="icon-sm" variant="ghost" aria-label="Toggle saved frame" title="Saved frame" aria-pressed={mode === "frame"} disabled={!scene?.source.frame_path} onClick={() => onMode(mode === "frame" ? "video" : "frame")}><ScanFace /></Button>
+          <FullscreenControl />
         </div>
   const playbackNotice = notice && <p className="playback-notice" role="status">{notice}</p>
   const controls = controlsHosts ? <>
@@ -62,5 +66,7 @@ export const VideoPlayer = memo(function VideoPlayer({ video, scenes, timelineSc
     </div>
     {mode === "frame" && scene && <div className="frame-caption"><span>Saved frame · {formatTime(scene.source.frame_timestamp, true)}</span><span>{scene.source.faces.length} face{scene.source.faces.length === 1 ? "" : "s"} detected</span></div>}
     {controls}
+    <SettingsPlaybackControl host={controlsHosts?.preview} playing={playing} disabled={!src || !duration} onToggle={playback.toggle} notice={notice} />
+
   </Card>
 })

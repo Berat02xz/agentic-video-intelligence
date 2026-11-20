@@ -6,7 +6,7 @@ This research project is being developed as a diploma thesis. Users will be able
 
 ## Project status
 
-The local preprocessing pipeline, structured frame analysis, and React dashboard are implemented. Preprocessing registers videos, detects cuts, extracts frames/audio, matches anonymous characters locally, and transcribes speech. The `process/` stage analyzes labeled, optimized frames with GPT-6 Luna. The CLI can submit **Batch** jobs, run **immediate Standard** Responses requests, or use **immediate Flex** (`service_tier: flex`) for half of Standard pricing. The `postprocess/` dashboard uploads videos through its local server, runs explicitly selected stages with live progress, and browses saved scenes, transcripts, character evidence, and analysis statistics. **Send to API** uses Standard by default; **Admin** can choose Flex for that run. Database-backed jobs, embedding indexes, semantic retrieval APIs, MCP tools, chat agents, PostgreSQL/pgvector, and a formal evaluation benchmark are **not** implemented yet; the architecture and roadmap below describe that broader target.
+The local preprocessing pipeline, structured frame analysis, and React dashboard are implemented. Preprocessing registers videos, detects cuts, extracts frames/audio, matches anonymous characters locally, and transcribes speech. The `process/` stage analyzes labeled, optimized frames with GPT-6 Luna via **Batch** jobs, **immediate Standard** Responses requests, or **immediate Flex** (`service_tier: flex`) for half of Standard pricing. Character descriptions include appearance, visible actions, expressions, and cautious emotion interpretations. The `postprocess/` dashboard uploads videos, runs explicitly selected stages with live progress (using Standard by default, or Flex when selected in Settings/Admin), and browses saved scenes, transcripts, character evidence, and analysis statistics. Agentic search uses the Responses API with a local read-only MCP bridge over saved evidence. Database storage, embeddings, and cross-video semantic indexing remain planned; the architecture and roadmap below describe that broader target.
 
 ## Quick start: open the website
 
@@ -35,6 +35,21 @@ npm --prefix postprocess/ui run dev
 ```
 
 Open the local URL printed by Vite. It reloads frontend changes and proxies video and API requests to the Python server. See [postprocess/README.md](postprocess/README.md) for the dashboard views, structure, and checks.
+
+## Video storage and cleanup
+
+`Videos/` is an optional input folder, ignored by Git. It is not required to run the dashboard. Both CLI registration and dashboard uploads save an independent source copy in `data/<video_id>/source.<extension>`, alongside the project's manifests and processing results. The dashboard uses that registered copy for playback and later processing.
+
+You can delete an input video, or the entire `Videos/` folder, once every video you want to keep has a complete registered copy. Compare SHA-256 hashes before removing an original:
+
+```powershell
+Get-FileHash -LiteralPath ".\Videos\example.mp4" -Algorithm SHA256
+Get-FileHash -LiteralPath ".\data\<video_id>\source.mp4" -Algorithm SHA256
+```
+
+Replace the example paths with your actual input and registered source; both hashes should match. Unregistered files in `Videos/` have no saved copy and must be kept or backed up separately. Keep the `data/` project folders: they contain the sources needed for playback, extracted evidence, and saved API results. If you selected a custom output root, check that location instead. Local media and results are ignored by Git, so a Git checkout does not restore them.
+
+After deleting the input, use `data/<video_id>` for frame analysis and Batch collection, or pass `data/<video_id>/source.<extension>` to preprocessing when resuming local stages. Commands pointing to the deleted input path will fail. You can find the video ID in its folder name under `data/`.
 
 ## GitHub repository description
 
@@ -168,6 +183,60 @@ Submitting multiple requests in a batch and including multiple images in one req
 
 ## Search and question-answering flow
 
+### Implemented: agentic search in the local dock
+
+Typing still filters scenes locally and reveals the timeline. The right-hand hide control becomes a Send arrow while the input contains text. Click Send or press Enter to ask GPT-6 Luna using the server's `OPENAI_API_KEY`; composition Enter does not submit. The key stays on the Python server. Install `requirements.txt` for this feature and restart the server after configuring credentials. Optional `OPENAI_SEARCH_MODEL` overrides the search model independently of frame analysis; its default is `gpt-6-luna`, with reasoning effort `none` and no provider-side response storage.
+
+The Python endpoint `POST /api/videos/<video_id>/search` runs a bounded Responses function-calling loop. It discovers and executes tools through the same project-scoped MCP JSON-RPC dispatcher exposed at `POST /api/videos/<video_id>/mcp`. This is a local MCP bridge: OpenAI emits function calls and Python executes MCP tool calls in-process. OpenAI does not connect directly to localhost. The MCP endpoint supports stateless Streamable HTTP JSON responses, protocol version `2025-06-18`, initialization, ping, tool discovery, and read-only tool calls. It is intended for local clients. Remote MCP would need a reachable secured server or a Secure MCP Tunnel; neither is configured automatically. See the official [function calling](https://developers.openai.com/api/docs/guides/function-calling) and [MCP documentation](https://developers.openai.com/api/docs/guides/tools-connectors-mcp).
+
+| Local tool | Evidence available |
+| --- | --- |
+| `list_videos` | Selected project's metadata, duration, and analysis coverage |
+| `search_video_segments` | Ranked word matches over saved descriptions and dialogue, with pagination |
+| `get_video_scenes` | Chronological scene summaries, including the ending, with pagination |
+| `get_segment_context` | A scene's complete saved observations/dialogue and up to two neighbors |
+
+The request includes the scene and source time from when typing began, so literal filtering does not change what "this room" refers to. Every tool stays inside the selected project. The agent can try synonyms and inspect summaries; this version has no vector index. Descriptions may not distinguish similar rooms, and sampled evidence can miss events. Search returns up to 10 best matches, even for requests for "all" scenes. Retrieval pages are capped at 10 scenes; additional pages and full context are requested only as needed. These results do not claim exhaustive coverage.
+
+Structured results contain `kind`, `text`, and `scene_ids`. Scene results replace the literal text filter and drive the timeline and scene browser. Answers restore full scene access and expand the existing dock upward at the same width, moving the project picker with it. Known IDs in answer text become timestamped scene pills; clicking one seeks to its source scene. Provider text renders as inert text. The server rejects unknown or unretrieved scene IDs. Editing, clearing, or switching projects invalidates pending replies; clearing a request does not undo usage already incurred on the server.
+
+The thinking orb, scene results, text answer, and error states have free previews under **Admin tools → Agentic search**. Live diagnostics show the model, reasoning setting, elapsed time, token counts, request counts, and tool trace. Each search allows at most eight model rounds, 24 tool calls, 1,600 output tokens per round, and bounded retrieved text. Two searches can run concurrently. Browsing, typing, previews, and the MCP tools themselves make no paid requests; Send does. Authentication, access, quota, and connection failures appear in the dock.
+
+No dashboard Agent Builder setup or separate agent key is required. The Responses API handles model decisions, and Python supplies the tool loop. An existing `OPENAI_API_KEY` environment variable takes precedence over `.env`. If an older environment key is rejected while the file contains your valid key, stop the server, run `Remove-Item Env:OPENAI_API_KEY -ErrorAction SilentlyContinue` in that PowerShell terminal, and start the server again. This clears only that terminal's environment variable; Python then loads the file's key.
+
+#### Agent evidence fields
+
+All scene retrieval tools return only scene ID, start/end times, evidence availability, `visual_summary`, `setting`, `objects`, `subjects`, `visible_actions`, and character actions without identity data. Original dialogue and timestamps are searched and returned only with `include_dialogue=true`; the agent is instructed to enable it only when speech matters to the question. The default is false. This allowlist also applies to neighboring-scene context and keyword ranking: limitations, visible text, character/face IDs, appearance/emotion fields, and dialogue summaries cannot contribute matches or enter tool responses. Existing local MCP clients can omit the new flag; model tool schemas require an explicit boolean. Full saved analysis and local browser filtering are unchanged.
+
+#### Live search activity
+
+The search bar receives live events while the request runs: reading saved evidence, waiting for a model response, using a named evidence tool, reading its result, and checking scene references. The elapsed counter measures real waiting time. Tool calls and their results appear automatically in the search bar while it runs; expand a tool entry to inspect its arguments and how many scenes/characters it returned. The input is read-only, and activity, pause, clear, and send buttons are hidden until completion. After completion or failure, use **Activity** to reopen the retained history. This shows actual operations, not the model's private reasoning. Admin tools provides free previews for preparing, waiting, and tool-use states.
+
+The browser requests `application/x-ndjson` from the existing search endpoint. Python flushes each activity event as a JSON line and ends with a result or error event; clients that request ordinary JSON retain the original response format. Clearing or switching projects aborts the browser stream and discards stale events. A disconnected browser stops further model rounds when the next event write detects the disconnect; a model request already in flight may still complete and incur usage.
+
+#### Agent request history and cost
+
+**Admin tools > Agentic search** and **Analytics** show each project's agent requests in place of the former character coverage panel. Rows show the question, timestamp, status, elapsed seconds, tool calls, distinct scenes supplied to the model, returned scene IDs, and estimated USD. Expand a question for each model round's latency/token counts/cost and each tool's duration/scene count. Tool scene counts include repeated reads; the request total deduplicates scene IDs. Returned counts include citations supplied in `scene_ids` for text answers.
+
+Records are saved locally as `data/<video_id>/agent_requests/<request_id>.json`; `GET /api/videos/<video_id>/search-history` returns the newest 50, with `offset`/`limit` pagination (maximum 100). Only requests made after this update have records. Completed, failed, and detected-disconnected requests are retained. Preview states make no records or paid calls. Invalid requests rejected before execution are not recorded.
+
+Prices use API-reported usage per model round and standard [GPT-6 Luna pricing](https://developers.openai.com/api/docs/models/gpt-6-luna), checked 2026-11-15, including cached input and long-context multipliers. Unknown models or missing usage display **Unrecorded**, with any known partial cost available in the breakdown. Estimates can differ from billing with regional/tier pricing. Model rounds carry the provider token cost; local evidence tools have no separate API fee. Request questions and measurements are persisted, without credentials or provider response bodies.
+
+Scene-field access is unchanged pending a choice of the lightweight evidence profile. Suggested priority: IDs/times and visual-evidence availability always; visual summary, setting, objects, actions, dialogue, character IDs, then visible text. Retrieve limitations and detailed appearance/expression/emotion only when needed. Limitations matter for uncertain evidence, but need not be repeated in every compact summary.
+
+#### Adjusting evidence budgets
+
+Search evidence limits are local application settings, not an OpenAI account quota. Configure them in the repository's `.env` file:
+
+```dotenv
+OPENAI_SEARCH_MAX_TOOL_CHARS=45000
+OPENAI_SEARCH_MAX_EVIDENCE_CHARS=180000
+```
+
+The first caps the JSON text from one tool result; the second caps the total retrieved text across the search. Both count characters, not tokens. For larger searches, for example, increase these to `90000` and `360000`; decrease them to read less evidence. Set positive integers and keep the total at least as large as the per-result limit. Restart Python after changes. Existing environment variables override `.env` values. Larger limits can increase input-token cost and latency because previous evidence is included in later model rounds. Separate limits on rounds, tool calls, output tokens, and elapsed time still apply. Budget errors report the measured amount and which evidence limit was exceeded.
+
+### Target: indexed, cross-video retrieval
+
 Example question:
 
 > Find the moment where someone puts a red bag on a table.
@@ -195,11 +264,11 @@ sequenceDiagram
     React-->>User: Answer and playable timestamps
 ```
 
-For the research prototype, React calls the OpenAI Responses API directly and supplies the exposed MCP endpoint. OpenAI calls the remote MCP tools. The frontend also uses ordinary backend endpoints for uploads, job progress, the video library, and playback.
+The diagram illustrates a possible future remote MCP deployment. The implemented local prototype sends questions from React to Python, which keeps the key server-side and bridges Responses function calls to local MCP tools. The frontend also uses ordinary backend endpoints for uploads, job progress, the video library, and playback.
 
 The endpoint must implement MCP over a supported transport, such as Streamable HTTP. A regular REST endpoint alone is not an MCP server. See the [official remote MCP documentation](https://developers.openai.com/api/docs/guides/tools-connectors-mcp).
 
-A backend proxy for OpenAI requests can be added for a deployed application without changing the retrieval services or tool contracts. Background ingestion requests are managed by the worker regardless of the chat request route.
+The current backend proxy can later use a secured remote MCP transport without moving credentials into React. Background ingestion requests are managed by the worker regardless of the chat request route.
 
 ### Initial MCP tools
 
@@ -510,24 +579,29 @@ The API project needs billing enabled, available quota, and access to the select
 
 ### Run on the preprocessed trailer
 
-Run from the repository root. The original video's contents identify its existing preprocessing directory. You can also pass `data/<video_id>` directly. Use `--data-dir` if preprocessing used a different output root.
+Run from the repository root. Preprocess an input file once, then use the resulting project directory for analysis. The commands below use the included local trailer's content ID; replace it with the ID printed by preprocessing for another video. An existing project does not need the original input file or another preprocessing run. Use the appropriate project path if preprocessing used a different output root.
 
 ```powershell
-# Prepare all frames locally; no key or API requests are needed.
+# First registration only: skip if this video already has preprocessing results.
 .\.venv\Scripts\python.exe -m preprocessing.process_video ".\Videos\Dune_ 3_Trailer.mp4"
-.\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --dry-run
+
+# Use the registered project even after deleting Videos/.
+$videoProject = ".\data\9547015fe8dbe1820bd79e7c0c300339ab350320fd8905df02d3aa3c2c1a1e8d"
+
+# Prepare API images locally; no key or API requests are needed.
+.\.venv\Scripts\python.exe -m process.analyze_frames $videoProject --dry-run
 
 # Small paid pilot: analyze the first three frames immediately.
-.\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --mode immediate --limit 3
+.\.venv\Scripts\python.exe -m process.analyze_frames $videoProject --mode immediate --limit 3
 
 # Submit the remaining frames using the cheaper asynchronous Batch API.
-.\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --mode batch
+.\.venv\Scripts\python.exe -m process.analyze_frames $videoProject --mode batch
 
 # Flex immediate requests from the CLI (dashboard choice is in Admin → API processing).
 .\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --mode immediate --service-tier flex
 
 # Check the saved Batch jobs and import available terminal results.
-.\.venv\Scripts\python.exe -m process.analyze_frames ".\Videos\Dune_ 3_Trailer.mp4" --mode collect
+.\.venv\Scripts\python.exe -m process.analyze_frames $videoProject --mode collect
 ```
 
 Batch mode submits and exits; it does not hold your terminal open for up to 24 hours. Repeat `--mode collect` later. A Batch's output is imported when it completes, fails, expires, or is cancelled; partial successes are preserved. `collect` reads the saved request selection/settings, so it also works if preprocessing files changed after submission.
@@ -663,11 +737,11 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Stop with `Ctrl+C`. Rebuild
 - **Scenes:** the grid tool opens a compact scene list beside its button. Category and character filters apply to both this list and the timeline. Browsing or scrolling the list never changes playback until a scene is selected.
 - **Scene details:** hover or focus the top-right scene card to reveal available setting, objects, actions, visible text, limitations, people, and raw data. Empty sections are omitted. There is no duplicate evidence button or panel.
 - **Characters:** avatars use saved references, or actual frame crops for unidentified detections. Clicking a face or character filters appearances. Boxes describe saved frames, not live tracking; sampled scene evidence cannot identify a visible speaker from dialogue alone.
-- **Analytics:** compact snapshot statistics and character coverage sit beside processing diagnostics: saved per-stage durations, input/output tokens, recorded attempts, estimated API cost, and the span between first and last API result records. The face chart has been removed. Missing measurements display as unrecorded. The recording span is not per-request latency or queue wait; these were not saved.
+- **Analytics:** compact snapshot statistics and per-project agent request history sit beside processing diagnostics: saved per-stage durations, input/output tokens, recorded attempts, estimated API cost, and the span between first and last API result records. The face chart has been removed. Missing measurements display as unrecorded. The recording span is not per-request latency or queue wait; these were not saved.
 
 The project pill selects and renames a registered local video without shifting the canvas. Adding a video with + turns the pill into a live upload/processing bar for scene, character, voice, and context work. The dropdown stays a compact list, with the next stage action beside eligible project titles. Every stage requires its own click, including Send to API. Completed analysis loads automatically, and interrupted jobs can resume from saved work. Theme tokens, radii, layout, highlights, and animations live in `postprocess/ui/src/index.css`. Desktop browser checks cover 1280x720, 1440x900, and 1920x1080, plus a 700-scene search/scrolling scenario.
 
-Playback reads the registered source in `data/<video_id>/` with byte-range seeking. Browser codec support applies. Uploads save the source, and each explicit stage action launches only its corresponding CLI stage; ordinary browsing makes no provider requests. Chatbot retrieval and MCP integration remain later work.
+Playback reads the registered source in `data/<video_id>/` with byte-range seeking. Browser codec support applies. Uploads save the source, and each explicit stage action launches only its corresponding CLI stage; ordinary browsing makes no provider requests. Agentic search uses local MCP evidence tools; embeddings and cross-video retrieval remain later work.
 
 See [the viewer documentation](postprocess/README.md) for source structure and validation.
 

@@ -1,11 +1,13 @@
 """Queue and progress tests use fake CLIs; no models or paid requests run."""
 import json
+import os
 import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import MagicMock, patch
 
-from .ingestion import ProcessingJobs, Progress, public_status, write_status
+from .ingestion import ProcessingJobs, Progress, analysis_environment, public_status, write_status
 
 
 def complete_stage(folder, stage, analysis_status="completed"):
@@ -26,6 +28,25 @@ def complete_stage(folder, stage, analysis_status="completed"):
 
 
 class IngestionTests(unittest.TestCase):
+    def test_api_metrics_publish_immediately_and_reject_invalid_provider_values(self):
+        state = {"status": "failed", "phase": "analysis", "stage": "analysis"}
+        progress = Progress(self.folder, state)
+        self.assertEqual(state["requests_sent"], 0)
+        progress.consume('INFO API_METRICS {"requests_sent": 1, "responses_received": 0, "estimated_cost_usd": 0.0}')
+        self.assertEqual(json.loads((self.folder / "ingestion.json").read_text()), state)
+        self.assertEqual(public_status(self.folder)["requests_sent"], 1)
+        progress.consume('INFO API_METRICS {"requests_sent": 1, "responses_received": 1, "estimated_cost_usd": 0.000205}')
+        status = public_status(self.folder)
+        self.assertEqual(status["responses_received"], 1)
+        self.assertEqual(status["estimated_cost_usd"], .000205)
+        for invalid in ('{"requests_sent": 1, "responses_received": 2, "estimated_cost_usd": 0}',
+                        '{"requests_sent": true, "responses_received": 0, "estimated_cost_usd": 0}',
+                        '{"requests_sent": 2, "responses_received": 1, "estimated_cost_usd": -1}', '[]'):
+            progress.consume('API_METRICS ' + invalid)
+        self.assertEqual(public_status(self.folder), status)
+        progress.consume('API_METRICS {"requests_sent": 2, "responses_received": 2, "estimated_cost_usd": null}')
+        self.assertIsNone(public_status(self.folder)["estimated_cost_usd"])
+
     def setUp(self):
         self.temporary = TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -50,6 +71,77 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(state["done"], 3)
         self.assertEqual(state["total"], 10)
         self.assertIn("transcription", state["completed_phases"])
+
+    def test_new_face_portraits_publish_immediately_and_remain_bounded(self):
+        state = {"status": "running", "phase": "faces", "stage": "faces"}
+        progress = Progress(self.folder, state)
+        (self.folder / "faces").mkdir()
+        for index in range(1, 31):
+            identifier = f"character_{index:03d}"
+            (self.folder / f"faces/{identifier}.jpg").write_bytes(b"crop")
+            progress.consume(f"INFO Saved new character: {identifier}")
+            saved = json.loads((self.folder / "ingestion.json").read_text())
+            self.assertEqual(saved["face_previews"][-1]["character_id"], identifier)
+        progress.consume("INFO Saved new character: character_030")
+        self.assertEqual(len(state["face_previews"]), 24)
+        self.assertEqual(state["face_previews"][0]["character_id"], "character_007")
+        self.assertEqual(state["character_count"], 30)
+        progress.consume("Faces 9/100: 2 detected, 2 assigned, 30 characters in bank")
+        self.assertEqual(state["done"], 9)
+        self.assertEqual(state["character_count"], 30)
+
+    def test_face_status_only_exposes_saved_public_crops(self):
+        (self.folder / "faces").mkdir()
+        (self.folder / "faces/character_001.jpg").write_bytes(b"crop")
+        previews = [
+            {"character_id": "character_001", "reference_path": "faces/character_001.jpg", "embedding": [1, 2]},
+            {"character_id": "character_002", "reference_path": "../private.jpg"},
+            {"character_id": "character_003", "reference_path": "faces/character_003.jpg"},
+            {"character_id": "../private", "reference_path": "../private.jpg"},
+        ]
+        write_status(self.folder, {"status": "waiting", "phase": "faces", "face_previews": previews, "character_count": 3})
+        status = public_status(self.folder)
+        self.assertEqual(status["face_previews"], [{"character_id": "character_001", "reference_path": "faces/character_001.jpg"}])
+        self.assertEqual(status["character_count"], 3)
+        self.assertNotIn("embedding", json.dumps(status))
+
+    def test_resumed_face_stage_seeds_existing_portraits_without_exposing_embeddings(self):
+        (self.folder / "faces").mkdir()
+        characters = []
+        for index in range(1, 31):
+            relative = f"faces/character_{index:03d}.jpg"
+            (self.folder / relative).write_bytes(b"crop")
+            characters.append({"character_id": f"character_{index:03d}", "reference_path": relative, "embedding": [1, 2]})
+        (self.folder / "characters.json").write_text(json.dumps({"characters": characters}))
+        state = {"status": "running", "phase": "inspection", "stage": "faces"}
+        Progress(self.folder, state)
+        self.assertEqual(state["character_count"], 30)
+        self.assertEqual(len(state["face_previews"]), 24)
+        self.assertNotIn("embedding", json.dumps(state))
+
+    def test_workspace_credentials_use_the_project_file_without_mutating_the_server(self):
+        (self.root / ".env").write_text('OPENAI_API_KEY=project-key\nOPENAI_MODEL=project-model\n', encoding="utf-8")
+        with patch("postprocess.ingestion.PROJECT_ROOT", self.root), patch.dict(os.environ, {"OPENAI_API_KEY": "inherited-key"}):
+            environment = analysis_environment()
+            self.assertEqual(environment["OPENAI_API_KEY"], "project-key")
+            self.assertEqual(environment["OPENAI_MODEL"], "project-model")
+            self.assertEqual(os.environ["OPENAI_API_KEY"], "inherited-key")
+
+    def test_expired_key_stops_before_preparing_or_sending_frames_and_reports_the_reason(self):
+        from openai import APIStatusError
+        state = {"status": "running", "phase": "analysis", "stage": "analysis"}
+        progress = Progress(self.folder, state)
+        error = APIStatusError("SECRET provider response", response=MagicMock(status_code=401, headers={}), body={"code": "expired_secret_key"})
+        with patch("postprocess.ingestion.analysis_environment", return_value={"OPENAI_API_KEY": "test-key"}), patch("openai.OpenAI") as client, patch("postprocess.ingestion.subprocess.Popen") as popen:
+            client.return_value.__enter__.return_value.models.retrieve.side_effect = error
+            self.assertEqual(ProcessingJobs.run_command(["python", "-m", "process.analyze_frames"], self.folder, progress), 1)
+            popen.assert_not_called()
+        self.assertEqual(state["error_code"], "api_key_expired")
+        self.assertIn("expired", state["message"])
+        self.assertNotIn("SECRET", (self.folder / "ingestion.log").read_text())
+        state["status"] = "failed"
+        write_status(self.folder, state)
+        self.assertEqual(public_status(self.folder)["error_code"], "api_key_expired")
 
     def test_one_active_run_per_project_and_durable_completion(self):
         entered, release = threading.Event(), threading.Event()
