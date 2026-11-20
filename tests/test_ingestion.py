@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
-from .ingestion import ProcessingJobs, Progress, analysis_environment, public_status, write_status
+from postprocess.ingestion import ProcessingJobs, Progress, analysis_environment, public_status, write_status
 
 
 def complete_stage(folder, stage, analysis_status="completed"):
@@ -238,7 +238,7 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(state["done"], 70813)
 
     def test_status_polling_can_overlap_frequent_atomic_updates(self):
-        from .ingestion import read_record
+        from postprocess.ingestion import read_record
         state = {"status": "running", "phase": "frames", "done": 0, "total": 100}
         write_status(self.folder, state)
         stopped = threading.Event()

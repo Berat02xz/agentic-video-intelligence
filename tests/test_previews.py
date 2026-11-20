@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from PIL import Image
-from .previews import ensure_preview, preview_relative
+from postprocess.previews import ensure_preview, preview_relative
 
 
 class PreviewTests(unittest.TestCase):

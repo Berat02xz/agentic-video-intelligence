@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from .serve import ViewerHandler
+from postprocess.serve import ViewerHandler
 
 
 class ViewerTests(unittest.TestCase):
@@ -63,7 +63,7 @@ class ViewerTests(unittest.TestCase):
     def test_small_image_response_and_conditional_cache(self):
         from io import BytesIO
         from PIL import Image
-        from .previews import preview_relative
+        from postprocess.previews import preview_relative
         source = self.root / "example" / "frames" / "preview-test.jpg"
         source.parent.mkdir(exist_ok=True)
         Image.new("RGB", (1920, 800), "green").save(source)
@@ -169,7 +169,7 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual(saved["accent_theme"], theme)
 
     def test_upload_waits_for_explicit_stage_and_status_publishes_progress(self):
-        from .ingestion import ProcessingJobs
+        from postprocess.ingestion import ProcessingJobs
         from .test_ingestion import complete_stage
         finished = threading.Event()
         calls = []

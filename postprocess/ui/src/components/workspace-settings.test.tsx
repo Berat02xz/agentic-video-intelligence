@@ -29,7 +29,7 @@ describe("admin tools", () => {
     }
     render(<Harness />)
     expect(screen.getByRole("region", { name: "Admin tools" }).textContent).toContain("50% off")
-    fireEvent.click(screen.getByRole("radio", { name: /Flex/i }))
+    fireEvent.click(screen.getByRole("switch", { name: /Flex/i }))
     expect(onTier).toHaveBeenCalledWith("flex")
     fireEvent.change(screen.getByLabelText("Status preview"), { target: { value: "transcription" } })
     fireEvent.change(screen.getByLabelText("Preview progress"), { target: { value: "80" } })

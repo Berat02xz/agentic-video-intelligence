@@ -19,12 +19,12 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from .process_video import process_video
-from .faces import FaceSettings, analyze_faces, download_models, match_character, normalize_embedding, process_faces, reconcile_faces
-from .scenes import detect_scenes, extract_scene_frames
-from .storage import file_hash, load_json, register_video, save_json
-from .transcription import match_transcript_to_scenes, transcribe_audio
-from .video import extract_audio, get_ffmpeg, inspect_video
+from preprocessing.process_video import process_video
+from preprocessing.faces import FaceSettings, analyze_faces, download_models, match_character, normalize_embedding, process_faces, reconcile_faces
+from preprocessing.scenes import detect_scenes, extract_scene_frames
+from preprocessing.storage import file_hash, load_json, register_video, save_json
+from preprocessing.transcription import match_transcript_to_scenes, transcribe_audio
+from preprocessing.video import extract_audio, get_ffmpeg, inspect_video
 
 
 def timed_word(identifier, start, end, text):

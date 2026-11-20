@@ -11,10 +11,10 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from .agent_search import search
-from .retrieval import VideoEvidence
-from .serve import ViewerHandler
-from .search_history import SearchMetrics, request_history
+from postprocess.agent_search import search
+from postprocess.retrieval import VideoEvidence
+from postprocess.serve import ViewerHandler
+from postprocess.search_history import SearchMetrics, request_history
 
 
 def response(output):
@@ -202,10 +202,12 @@ class AgentSearchTests(unittest.TestCase):
         frames = json.loads(path.read_text())["frames"]
         frames[0]["analysis"]["visual_summary"] = "People talk during the time in this scene."
         frames[1]["analysis"]["visual_summary"] = "Another quiet time in the hallway."
-        frames[2]["analysis"]["visual_summary"] = "Neo dodges a bullet on the rooftop."
+        frames[2]["analysis"]["visual_summary"] = "Neo dodges bullets on the rooftop."
         path.write_text(json.dumps({"frames": frames}))
-        result = VideoEvidence(self.folder).call("search_video_segments", {"query": "bullet time scene", "offset": 0, "limit": 10})
+        result = VideoEvidence(self.folder).call("search_video_segments", {"query": "bullet dodging scene", "offset": 0, "limit": 10})
         self.assertEqual([s["scene_id"] for s in result["scenes"]], ["scene_0003"])
+        ctx = VideoEvidence(self.folder).call("get_segment_context", {"scene_id": "scene_0001", "neighbors": 6})
+        self.assertEqual(len(ctx["scenes"]), 3)
 
     def test_http_stream_delivers_progress_before_completion(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), partial(ViewerHandler, data_dir=self.root))

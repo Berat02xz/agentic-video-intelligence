@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .search_history import SearchMetrics, estimate_cost, request_history
+from postprocess.search_history import SearchMetrics, estimate_cost, request_history
 
 
 class SearchHistoryTests(unittest.TestCase):

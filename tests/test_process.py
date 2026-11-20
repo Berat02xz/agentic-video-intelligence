@@ -21,14 +21,14 @@ from pydantic import ValidationError
 
 from preprocessing.storage import file_hash, load_json, save_json
 
-from .analyze_frames import (
+from process.analyze_frames import (
     analyze_frames, prepare_requests, publish_results, read_result, result_path, run_immediate, save_result,
 )
-from .openai_client import (
+from process.openai_client import (
     Settings, api_error, create_client, create_response, estimate_cost, interpret_response,
     request_body, resource_unavailable, submit_batch, write_batch_files,
 )
-from .schema import FrameAnalysis, response_format
+from process.schema import FrameAnalysis, response_format
 
 
 def analysis_text(summary="A person stands in a desert.", dialogue=None):
@@ -71,7 +71,7 @@ class SchemaAndCostTests(unittest.TestCase):
     def test_character_links_reject_invented_swapped_and_duplicate_ids(self):
         faces = [{"face_id": "face_01", "character_id": "character_001"},
                  {"face_id": "face_02", "character_id": None}]
-        from .schema import validate_character_links
+        from process.schema import validate_character_links
 
         valid = FrameAnalysis.model_validate({**analysis_text(), "characters": [self.character()]})
         validate_character_links(valid, faces)
@@ -86,7 +86,7 @@ class SchemaAndCostTests(unittest.TestCase):
                 {**analysis_text(), "characters": [self.character(), self.character()]}), faces)
 
     def test_invented_interaction_and_excessive_actions_are_rejected(self):
-        from .schema import validate_character_links
+        from process.schema import validate_character_links
 
         character = {**self.character(), "actions": ["Looking at character_999"]}
         with self.assertRaises(ValueError):
@@ -192,7 +192,7 @@ class ProcessTests(unittest.TestCase):
         context = json.loads(request_body(labeled, self.folder, self.settings)["input"][0]["content"][0]["text"])
         self.assertEqual(context["face_context"], [{"face_id": "face_01", "character_id": "character_001"}])
         self.assertNotIn("embedding", json.dumps(context))
-        from .images import validate_faces
+        from process.images import validate_faces
         validate_faces(faces, 1280, 720)
 
     def test_bad_boxes_missing_registry_and_stale_mappings_fail_before_api(self):
@@ -208,7 +208,7 @@ class ProcessTests(unittest.TestCase):
         (self.folder / "characters.json").unlink()
         with self.assertRaisesRegex(ValueError, "stale"):
             self.items()
-        from .images import validate_faces
+        from process.images import validate_faces
         for box in ([0, 0, -1, 20], [0, 0, float("nan"), 20], [1270, 0, 20, 20]):
             with self.subTest(box=box), self.assertRaises(ValueError):
                 validate_faces([{"face_id": "face_01", "character_id": None, "bbox": box}], 1280, 720)

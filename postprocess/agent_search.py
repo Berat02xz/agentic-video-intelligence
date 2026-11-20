@@ -37,13 +37,18 @@ Use list_videos for exact duration. Browse ending scenes when an event is meant.
 For requests to find/show scenes return kind=scenes, and the matching scene_ids.
 For questions return kind=answer with concise plain text and exact scene_ID references
 inline, e.g. scene_0001. Do not use Markdown links, HTML, or invented citations.
-Search uses OR keywords, not vector search. Run up to 3 parallel synonym queries in round 1
-using specific visual nouns, objects, settings or actions (never generic words like
-'scene', 'moment', 'video', 'time'). Browse chronological summaries only if keyword
-searches miss. Return up to 10 best matching scenes, even when the user says 'all'. Do not
-attempt exhaustive enumeration. Start with one ranked page of 10; retrieve another page or
-context only when needed to answer accurately. Stop and answer as soon as you have strong
-matches. Say 'top matches', never claim completeness.
+Search uses OR keywords, not vector search. Frame descriptions are literal and do not
+contain film jargon or character names. Translate cinematic or plot queries into
+observable visuals, postures, clothing, objects, settings or actions (for example,
+'leaning backward', 'coat', 'rooftop', 'handgun' instead of only 'bullet time' or 'Neo'),
+and never use generic words like 'scene', 'moment', 'video', 'time'. Run up to 3 parallel
+synonym queries in round 1. When a hit lands in an action sequence, call
+get_segment_context with neighbors=6 to inspect surrounding scenes for the exact peak
+moment before answering. Browse chronological summaries only if keyword searches miss.
+Return up to 10 best matching scenes, even when the user says 'all'. Do not attempt
+exhaustive enumeration. Start with one ranked page of 10; retrieve another page or
+context only when needed to answer accurately. Stop and answer as soon as you have the
+exact matching scenes. Say 'top matches', never claim completeness.
 Inspect details when summaries are insufficient. Distinguish missing visual analysis
 from absence of an event. Only cite or select scene IDs actually retrieved by tools.
 Use only scene IDs/times, evidence availability, visual_summary, setting, objects,

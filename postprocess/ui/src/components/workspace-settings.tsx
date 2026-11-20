@@ -1,4 +1,3 @@
-import { BorderBeam } from "border-beam"
 import { ChevronDown, RotateCcw } from "lucide-react"
 import { Switch } from "@/components/ui/switch"
 import type { ProcessingStatus } from "@/lib/video"
@@ -71,28 +70,11 @@ export function WorkspaceSettings({
   const previewing = debug.agent !== "live" || effectiveStatus !== "live" || debug.showRawJson
   return <section className="workspace-settings" aria-label={onChange ? "Workspace settings" : "Admin tools"}>
     <header className="settings-heading"><h1>Admin tools</h1>{onReset && <button className="settings-reset" onClick={onReset} disabled={!previewing} aria-label="Reset previews" title="Reset previews"><RotateCcw size={14} /></button>}</header>
-    {onTier && <fieldset className="admin-group" aria-describedby="api-tier-hint">
-      <legend>API processing</legend>
-      <div className="tier-switch" data-tier={tier}>
-        <label className="tier-switch-option" data-active={tier === "standard"}>
-          <input type="radio" name="api-tier" value="standard" checked={tier === "standard"} onChange={() => onTier("standard")} />
-          <span>Standard</span>
-        </label>
-        <BorderBeam className="tier-flex-beam" size="sm" borderRadius={10} theme="dark" colorVariant="mono" staticColors
-          strength={0.85} brightness={1.25} glowSize={0.8} duration={6} active={tier === "flex"}>
-          <label className="tier-switch-option tier-switch-flex" data-active={tier === "flex"}>
-            <input type="radio" name="api-tier" value="flex" checked={tier === "flex"} onChange={() => onTier("flex")} />
-            <span>Flex</span>
-            <span className="tier-off">50% off</span>
-          </label>
-        </BorderBeam>
-      </div>
-      <p className="admin-hint" id="api-tier-hint">Flex is half the Standard price. Responses are slower and may retry if capacity is unavailable.</p>
-    </fieldset>}
-    {onChange && <div className="settings-basics">
-      {onWhiteModeChange && <label className="settings-row">White mode<Switch aria-label="White mode" checked={whiteMode} onCheckedChange={onWhiteModeChange} /></label>}
-      <label className="settings-row">Raw scene JSON<Switch aria-label="Show raw scene JSON" checked={debug.showRawJson} onCheckedChange={showRawJson => update({ showRawJson })} /></label>
-    </div>}
+    <div className="settings-basics">
+      {onTier && <label className="settings-row">Flex (50% off)<Switch aria-label="Flex (50% off)" checked={tier === "flex"} onCheckedChange={checked => onTier(checked ? "flex" : "standard")} /></label>}
+      {onChange && onWhiteModeChange && <label className="settings-row">White mode<Switch aria-label="White mode" checked={whiteMode} onCheckedChange={onWhiteModeChange} /></label>}
+      {onChange && <label className="settings-row">Raw scene JSON<Switch aria-label="Show raw scene JSON" checked={debug.showRawJson} onCheckedChange={showRawJson => update({ showRawJson })} /></label>}
+    </div>
     <details className="settings-disclosure" open={!onChange}><summary>Status preview<ChevronDown aria-hidden="true" /></summary><div className="settings-disclosure-content">
       <label className="settings-row">State<select aria-label="Status preview" value={effectiveStatus} onChange={event => setStatusPreview(event.target.value as StatusPreview)}>
         {[["live", "Live"], ["idle", "Search"], ["upload", "Uploading"], ["scenes", "Scenes"], ["frames", "Frames"], ["transcription", "Transcription"], ["faces", "Face bank"], ["analysis", "Analysis"], ["ready", "Ready"], ["failed", "Error"]].map(([value, label]) => <option key={value} value={value}>{label}</option>)}

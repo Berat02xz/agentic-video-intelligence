@@ -11,6 +11,16 @@ STOP_WORDS = frozenset({
 })
 
 
+def word_variants(word: str) -> tuple[str, ...]:
+    """Return the word and a lightweight stem for >=4-char tokens so inflections match."""
+    variants = [word]
+    for suffix in ("ing", "ed", "es", "s"):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 4:
+            variants.append(word[: -len(suffix)])
+            break
+    return tuple(variants)
+
+
 def visual_evidence(analysis):
     """Project saved analysis onto the fields authorized for agent retrieval."""
     if not isinstance(analysis, dict):
@@ -84,8 +94,8 @@ class VideoEvidence:
                  {"query": {"type": "string", "maxLength": 500}, "offset": integer, "limit": {"type": "integer", "minimum": 1, "maximum": 10}, "include_dialogue": dialogue}),
             tool("get_video_scenes", "Browse chronological scene summaries, including the ending. Use this for broad semantic coverage, or when keyword search misses synonyms. Paginate using next_offset.",
                  {"offset": integer, "limit": {"type": "integer", "minimum": 1, "maximum": 10}, "include_dialogue": dialogue}),
-            tool("get_segment_context", "Read allowed visual evidence for a scene and up to two neighbors: summary, setting, objects, subjects, visible actions and character actions without identity data. Dialogue is opt-in. Use the current scene to resolve 'this room' or 'they'.",
-                 {"scene_id": {"type": "string"}, "neighbors": {"type": "integer", "minimum": 0, "maximum": 2}, "include_dialogue": dialogue}),
+            tool("get_segment_context", "Read allowed visual evidence for a scene and up to six neighbors each side: summary, setting, objects, subjects, visible actions and character actions without identity data. Dialogue is opt-in. Use neighbors=6 when a hit lands in an action sequence to find the exact peak moment.",
+                 {"scene_id": {"type": "string"}, "neighbors": {"type": "integer", "minimum": 0, "maximum": 6}, "include_dialogue": dialogue}),
         ]
 
     def call(self, name: str, arguments: dict):
@@ -118,19 +128,23 @@ class VideoEvidence:
             raw_words = set(re.findall(r"\w+", arguments["query"].casefold()))
             content_words = raw_words - STOP_WORDS
             words = content_words or raw_words
+            variants = {word: word_variants(word) for word in words}
             phrase = " ".join(re.findall(r"\w+", arguments["query"].casefold()))
-            texts = [
-                (scene, json.dumps([scene["analysis"], scene["dialogue"] if arguments["include_dialogue"] else []], ensure_ascii=False).casefold())
-                for scene in scenes
-            ]
-            df = {word: sum(word in text for _, text in texts) for word in words}
+            texts = []
+            for scene in scenes:
+                analysis = scene["analysis"] or {}
+                action_text = json.dumps([analysis.get("visual_summary", ""), analysis.get("visible_actions", [])], ensure_ascii=False).casefold()
+                full_text = json.dumps([scene["analysis"], scene["dialogue"] if arguments["include_dialogue"] else []], ensure_ascii=False).casefold()
+                texts.append((scene, full_text, action_text))
+            df = {word: sum(any(v in full for v in variants[word]) for _, full, _ in texts) for word in words}
             ranked = []
-            for scene, text in texts:
-                matched = [word for word in words if word in text]
+            for scene, full, action_text in texts:
+                matched = [word for word in words if any(v in full for v in variants[word])]
                 if matched:
                     idf_score = sum(1.0 / (1.0 + df[word]) for word in matched)
-                    phrase_bonus = 2.0 if phrase and len(words) > 1 and phrase in text else 0.0
-                    ranked.append((len(matched) * 10.0 + idf_score + phrase_bonus, scene))
+                    action_bonus = sum(0.5 for word in matched if any(v in action_text for v in variants[word]))
+                    phrase_bonus = 2.0 if phrase and len(words) > 1 and phrase in full else 0.0
+                    ranked.append((len(matched) * 10.0 + idf_score + action_bonus + phrase_bonus, scene))
             scenes = [s for _, s in sorted(ranked, key=lambda item: (-item[0], item[1]["start_time"]))]
         offset, limit = arguments["offset"], arguments["limit"]
         page = scenes[offset:offset + limit]

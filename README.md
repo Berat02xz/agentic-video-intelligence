@@ -6,7 +6,7 @@ This research project is being developed as a diploma thesis. Users will be able
 
 ## Project status
 
-The local preprocessing pipeline, structured frame analysis, and React dashboard are implemented. Preprocessing registers videos, detects cuts, extracts frames/audio, matches anonymous characters locally, and transcribes speech. The `process/` stage analyzes labeled, optimized frames with GPT-6 Luna via **Batch** jobs, **immediate Standard** Responses requests, or **immediate Flex** (`service_tier: flex`) for half of Standard pricing. Character descriptions include appearance, visible actions, expressions, and cautious emotion interpretations. The `postprocess/` dashboard uploads videos, runs explicitly selected stages with live progress (using Standard by default, or Flex when selected in Settings/Admin), and browses saved scenes, transcripts, character evidence, and analysis statistics. Agentic search uses the Responses API with a local read-only MCP bridge over saved evidence. Database storage, embeddings, and cross-video semantic indexing remain planned; the architecture and roadmap below describe that broader target.
+The local preprocessing pipeline, structured frame analysis, and React dashboard are implemented. Preprocessing registers videos, detects cuts, extracts frames/audio, matches anonymous characters locally, and transcribes speech. The `process/` stage analyzes labeled, optimized frames with GPT-6 Luna via **Batch** jobs, **immediate Standard** Responses requests, or **immediate Flex** (`service_tier: flex`) for half of Standard pricing. Character descriptions include appearance, visible actions, expressions, and cautious emotion interpretations. The `postprocess/` dashboard uploads videos, runs explicitly selected stages with live progress (using Standard by default, or Flex when toggled in **Settings/Admin**), and browses saved scenes, transcripts, character evidence, and analysis statistics. Agentic search uses the OpenAI Responses API with a local read-only MCP bridge over saved evidence, parallel tool calling, stop-word/stem/IDF ranking, and `neighbors=6` sequence inspection. All Python tests live in `tests/`. Database storage, local semantic embeddings (#4 in the roadmap), and cross-video semantic indexing remain planned; the architecture, parameters, and roadmap below describe both the implemented system and the thesis target.
 
 ## Quick start: open the website
 
@@ -192,9 +192,26 @@ The Python endpoint `POST /api/videos/<video_id>/search` runs a bounded Response
 | Local tool | Evidence available |
 | --- | --- |
 | `list_videos` | Selected project's metadata, duration, and analysis coverage |
-| `search_video_segments` | Ranked word matches over saved descriptions and dialogue, with pagination |
-| `get_video_scenes` | Chronological scene summaries, including the ending, with pagination |
-| `get_segment_context` | A scene's complete saved observations/dialogue and up to two neighbors |
+| `search_video_segments` | Stop-word-filtered, stemmed, IDF + action-weighted OR keyword search over saved descriptions and optional dialogue (`limit` 1–10) |
+| `get_video_scenes` | Chronological scene summaries, including the ending, with pagination (`limit` 1–10) |
+| `get_segment_context` | A scene's complete saved observations/dialogue and up to six neighbors each side (`neighbors` 0–6) |
+
+#### Parameter choices & design rationale (thesis reference)
+
+1. **Preprocessing (`preprocessing/`):**
+   * **Scene cuts (`threshold=27.0`, `min_scene_seconds=0.6`):** `PySceneDetect` content-threshold cuts avoid micro-fragments shorter than 0.6s while capturing rapid action edits; one midpoint frame is extracted per scene so cost scales with narrative cuts rather than raw FPS.
+   * **Transcription (`faster-whisper` `small`, `compute_type="int8"`, `beam_size=5`, `vad_threshold=0.35`):** Runs locally on CPU/CUDA with Silero VAD to suppress music/silence hallucinations and preserve word-level timestamps for exact scene alignment.
+   * **Local character bank (`InsightFace` `buffalo_l`):** `detection_score=0.6`, `detection_edge=640`, `min_face_size=40`, `min_sharpness=20.0`. Reference portraits require stricter quality (`reference_min_size=60`, `reference_min_sharpness=60.0`, `reference_max_pose=0.30`). Cross-scene identity matching uses cosine similarity with an uncertainty interval (`match_similarity=0.35`, `new_similarity=0.30`, `match_margin=0.08`) to avoid merging lookalikes or fragmenting one character.
+
+2. **Frame Analysis (`process/`):**
+   * **Model & image budget (`gpt-6-luna`, `reasoning="none"`, `max_edge=768`, `jpeg_quality=80`, `detail="high"`, `max_output_tokens=1200`, `store=False`):** Resizing to 768px at JPEG quality 80 keeps token cost low while preserving readable faces/objects for `detail="high"`. `validate_character_links` and a strict Pydantic schema reject hallucinated character IDs or invented dialogue when no transcript exists.
+   * **Tiers:** **Standard** (default), **Flex** (`service_tier="flex"`, 50% off, `FLEX_TIMEOUT_SECONDS=900.0`, `FLEX_ATTEMPTS=5` with exponential backoff on `429`), and **Batch** (50% off, 24h window).
+
+3. **Agentic MCP Bridge & Search (`postprocess/agent_search.py`, `postprocess/retrieval.py`):**
+   * **Stateless Responses loop (`store=False`, `parallel_tool_calls=True`, `MAX_ROUNDS=8`, `MAX_CALLS=24`, `max_output_tokens=1600`):** `tool_choice="required"` on turn 0 prevents answering from priors without inspecting evidence; `parallel_tool_calls=True` lets the model issue up to 3 visual synonym queries in round 1 (1 round-trip instead of 3); on the final round (`turn == MAX_ROUNDS - 1`), `tool_choice="none"` forces a grounded answer from already-retrieved scenes instead of failing at the step limit.
+   * **Why `neighbors=6` in `get_segment_context`:** Single-frame VLM descriptions are literal (e.g., *"leaning dramatically backward on a greenish paved surface"* in `scene_1859`) and do not contain film jargon (`"bullet time"`) or character names (`"Neo"`). When a keyword search lands on a nearby action beat (e.g., `scene_1852` or `scene_1854` with `"motion-blurred"` / `"rooftop"`), `neighbors=2` stopped 3 scenes short of `scene_1859`. Widening `neighbors` to `6` lets the agent inspect 13 surrounding scenes in a single call to pinpoint the climax.
+   * **Lexical ranking (`search_video_segments`):** Strips generic query words (`scene`, `time`, `moment`, `video`, etc.), applies lightweight suffix stemming (`ing`, `ed`, `es`, `s` for ≥4-char tokens so `bullets` ↔ `bullet`, `dodging` ↔ `dodge`, `leaning` ↔ `lean`), scores rare terms higher via IDF (`1 / (1 + df)`), adds a `+0.5` bonus per match in `visual_summary`/`visible_actions`, and adds `+2.0` for exact phrase matches.
+   * **Grounding & telemetry:** Every cited `scene_id` (both in `scene_ids` and inline in `text`) must exist in `evidence.by_id` and have been returned by a tool call (`seen` set) during that session. Exact per-round `input_tokens`, `output_tokens`, `cached_tokens`, and `estimated_cost_usd` are saved in `data/<video_id>/agent_requests/<request_id>.json`.
 
 The request includes the scene and source time from when typing began, so literal filtering does not change what "this room" refers to. Every tool stays inside the selected project. The agent can try synonyms and inspect summaries; this version has no vector index. Descriptions may not distinguish similar rooms, and sampled evidence can miss events. Search returns up to 10 best matches, even for requests for "all" scenes. Retrieval pages are capped at 10 scenes; additional pages and full context are requested only as needed. These results do not claim exhaustive coverage.
 
@@ -234,6 +251,13 @@ OPENAI_SEARCH_MAX_EVIDENCE_CHARS=180000
 ```
 
 The first caps the JSON text from one tool result; the second caps the total retrieved text across the search. Both count characters, not tokens. For larger searches, for example, increase these to `90000` and `360000`; decrease them to read less evidence. Set positive integers and keep the total at least as large as the per-result limit. Restart Python after changes. Existing environment variables override `.env` values. Larger limits can increase input-token cost and latency because previous evidence is included in later model rounds. Separate limits on rounds, tool calls, output tokens, and elapsed time still apply. Budget errors report the measured amount and which evidence limit was exceeded.
+
+### Future Option (#4): Hybrid Lexical + Local Semantic Embeddings
+
+Currently, `search_video_segments` is purely lexical (stop-word filtering + suffix stemming + IDF + action-field boost). A planned thesis extension is adding a `semantic_search_scenes` MCP tool backed by embeddings of `visual_summary + visible_actions`:
+
+* **Pros:** Bridges conceptual gaps with zero keyword overlap (e.g., `"bullet time"` → `"leaning dramatically backward"`), often resolves queries in 1 hop with fewer agent rounds/tokens, and enables a direct thesis ablation comparing *pure lexical MCP* vs. *hybrid lexical + semantic MCP*.
+* **Cons:** Requires an extra indexing step (local `sentence-transformers` model weights or OpenAI Embeddings API calls), index synchronization whenever `scenes_analysis.json` changes, additional vector-search dependencies in a currently pure-JSON retrieval module, and less transparent ranking than deterministic IDF scoring.
 
 ### Target: indexed, cross-video retrieval
 
@@ -419,7 +443,7 @@ preprocessing/
     faces.py                  # Local CPU face detection, character bank, and checkpoints
     transcription.py          # Local speech recognition and scene matching
     storage.py                # Source registration and JSON persistence
-    test_preprocessing.py     # All automated preprocessing tests
+tests/                        # Unified Python test suite (preprocessing, process, postprocess)
 requirements.txt
 ```
 
@@ -543,7 +567,7 @@ Videos without audio finish successfully with transcription marked as skipped. `
 ### Run the tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest preprocessing.test_preprocessing -v
+.\.venv\Scripts\python.exe -m unittest tests.test_preprocessing -v
 ```
 
 All preprocessing tests live in one file. They cover JSON persistence, source registration, utterance matching, pipeline recovery/logging, locking, character reuse, blurry/small faces, ambiguous matches, per-frame checkpoints, stale inputs, and verified model downloads. Media integration tests generate small videos and check real hard-cut detection, JPEG contents, no-cut/no-audio handling, delayed-audio alignment, and extracted WAV format. Speech and face models are mocked in automated tests so they do not download models or depend on GPU hardware; the Windows-specific GPU-library test is skipped on other operating systems.
@@ -617,7 +641,7 @@ process/
     images.py                # Optimized JPEG copies with scaled face boxes and labels
     schema.py                # Pydantic response contract and grounded analysis prompt
     openai_client.py         # Requests, response validation, usage, and Batch submission
-    test_process.py          # All frame-analysis tests; no paid requests
+tests/                       # Unified Python test suite (see tests/test_process.py)
 .env.example                 # Committed credential template
 .env                         # Your local key; ignored by Git
 ```
@@ -712,7 +736,7 @@ Exit codes: `0` for a successful dry run, completed analysis, or pending submiss
 ### Tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest preprocessing.test_preprocessing process.test_process -v
+.\.venv\Scripts\python.exe -m unittest discover -t . -s tests -p "test_*.py" -v
 ```
 
 Frame-analysis tests use real temporary JPEG/JSON files and mocked provider responses. They cover image sizing, source preservation, dialogue attribution, strict output validation, refusals/incomplete responses, cache invalidation, usage accounting, retries, Batch file limits, out-of-order imports, expired partial jobs, submission recovery, and concurrency protection. They never require a key, paid request, or GPU.
