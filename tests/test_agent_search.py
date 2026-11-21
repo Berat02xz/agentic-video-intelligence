@@ -17,8 +17,9 @@ from postprocess.serve import ViewerHandler
 from postprocess.search_history import SearchMetrics, request_history
 
 
-def response(output):
-    return SimpleNamespace(model_dump=lambda **_: {"status": "completed", "output": output, "usage": {"input_tokens": 10, "output_tokens": 5}})
+def response(output, usage=None):
+    payload = usage or {"input_tokens": 10, "output_tokens": 5}
+    return SimpleNamespace(model_dump=lambda **_: {"status": "completed", "output": output, "usage": payload})
 
 
 def call(name="get_video_scenes", arguments=None):
@@ -196,6 +197,112 @@ class AgentSearchTests(unittest.TestCase):
         client.responses.create.return_value = SimpleNamespace(model_dump=lambda **_: {"status": "incomplete", "output": []})
         with self.assertRaisesRegex(ValueError, "could not complete"):
             search(self.folder, "question", None, 0, client=client)
+
+    def test_keyword_search_ignores_field_names_and_uses_word_boundaries(self):
+        path = self.folder / "analysis/scenes_analysis.json"
+        frames = json.loads(path.read_text())["frames"]
+        frames[0]["analysis"].update({
+            "visual_summary": "A woman walks through the kitchen",
+            "setting": "Kitchen",
+            "objects": ["teapot"],
+            "subjects": ["woman"],
+            "visible_actions": ["walking"],
+        })
+        frames[1]["analysis"].update({
+            "visual_summary": "A man sits at a desk",
+            "setting": "Office",
+            "objects": [],
+            "subjects": ["man"],
+            "visible_actions": ["sitting"],
+        })
+        frames[2]["analysis"].update({
+            "visual_summary": "An empty hallway",
+            "setting": "Hallway",
+            "objects": [],
+            "subjects": [],
+            "visible_actions": [],
+        })
+        path.write_text(json.dumps({"frames": frames}))
+        evidence = VideoEvidence(self.folder)
+        for generic in ("setting", "object", "action"):
+            self.assertEqual(evidence.call("search_video_segments", {"query": generic, "offset": 0, "limit": 10})["total"], 0,
+                             f"field name {generic!r} should not match every scene")
+        self.assertEqual(evidence.call("search_video_segments", {"query": "man", "offset": 0, "limit": 10})["total"], 1)
+        self.assertEqual(evidence.call("search_video_segments", {"query": "man", "offset": 0, "limit": 10})["scenes"][0]["scene_id"], "scene_0002")
+        self.assertEqual(evidence.call("search_video_segments", {"query": "woman", "offset": 0, "limit": 10})["total"], 1)
+        self.assertEqual(evidence.call("search_video_segments", {"query": "woman", "offset": 0, "limit": 10})["scenes"][0]["scene_id"], "scene_0001")
+
+    def test_keyword_search_links_silent_e_and_plural_forms(self):
+        path = self.folder / "analysis/scenes_analysis.json"
+        frames = json.loads(path.read_text())["frames"]
+        frames[0]["analysis"].update({
+            "visual_summary": "People dodge incoming objects",
+            "setting": "Street",
+            "objects": ["debris"],
+            "subjects": ["people"],
+            "visible_actions": ["dodging"],
+        })
+        frames[1]["analysis"].update({
+            "visual_summary": "Suburban houses line the road",
+            "setting": "Suburb",
+            "objects": [],
+            "subjects": [],
+            "visible_actions": [],
+        })
+        frames[2]["analysis"].update({
+            "visual_summary": "An empty hallway",
+            "setting": "Hallway",
+            "objects": [],
+            "subjects": [],
+            "visible_actions": [],
+        })
+        path.write_text(json.dumps({"frames": frames}))
+        evidence = VideoEvidence(self.folder)
+        queries = {
+            "dodging": "scene_0001",
+            "dodges": "scene_0001",
+            "dodged": "scene_0001",
+            "dodge": "scene_0001",
+            "house": "scene_0002",
+            "houses": "scene_0002",
+        }
+        for query, scene_id in queries.items():
+            with self.subTest(query=query):
+                hits = evidence.call("search_video_segments", {"query": query, "offset": 0, "limit": 10})
+                self.assertEqual(hits["total"], 1)
+                self.assertEqual(hits["scenes"][0]["scene_id"], scene_id)
+
+    def test_canonical_stems_keep_precision_and_doubled_consonants(self):
+        raw, frames = [], []
+        samples = [
+            ("scene_0001", "People dodge incoming debris"),
+            ("scene_0002", "Suburban houses line the road"),
+            ("scene_0003", "Athletes run laps"),
+            ("scene_0004", "Students sit quietly"),
+            ("scene_0005", "Drivers care for the vehicle"),
+            ("scene_0006", "Crowds hate the delay"),
+            ("scene_0007", "A cartoon doge appears"),
+        ]
+        for index, (scene_id, summary) in enumerate(samples):
+            raw.append({"scene_id": scene_id, "start_time": index, "end_time": index + 1})
+            frames.append({"status": "completed", "source": {"scene_id": scene_id},
+                           "analysis": {"visual_summary": summary, "setting": "Room", "characters": []}})
+        (self.folder / "scenes.json").write_text(json.dumps({"scenes": raw}))
+        (self.folder / "analysis/scenes_analysis.json").write_text(json.dumps({"frames": frames}))
+        evidence = VideoEvidence(self.folder)
+        matches = {
+            "dodge": "scene_0001", "dodging": "scene_0001", "dodges": "scene_0001", "dodged": "scene_0001",
+            "house": "scene_0002", "houses": "scene_0002",
+            "run": "scene_0003", "running": "scene_0003",
+            "sit": "scene_0004", "sitting": "scene_0004",
+        }
+        for query, scene_id in matches.items():
+            with self.subTest(query=query):
+                hits = evidence.call("search_video_segments", {"query": query, "offset": 0, "limit": 10})
+                self.assertEqual([scene["scene_id"] for scene in hits["scenes"]], [scene_id])
+        for query in ("car", "hat", "dog", "setting", "object", "action", "man"):
+            with self.subTest(query=query):
+                self.assertEqual(evidence.call("search_video_segments", {"query": query, "offset": 0, "limit": 10})["total"], 0)
 
     def test_search_filters_filler_words_and_prefers_rare_terms(self):
         path = self.folder / "analysis/scenes_analysis.json"

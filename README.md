@@ -6,7 +6,7 @@ This research project is being developed as a diploma thesis. Users will be able
 
 ## Project status
 
-The local preprocessing pipeline, structured frame analysis, and React dashboard are implemented. Preprocessing registers videos, detects cuts, extracts frames/audio, matches anonymous characters locally, and transcribes speech. The `process/` stage analyzes labeled, optimized frames with GPT-6 Luna via **Batch** jobs, **immediate Standard** Responses requests, or **immediate Flex** (`service_tier: flex`) for half of Standard pricing. Character descriptions include appearance, visible actions, expressions, and cautious emotion interpretations. The `postprocess/` dashboard uploads videos, runs explicitly selected stages with live progress (using Standard by default, or Flex when toggled in **Settings/Admin**), and browses saved scenes, transcripts, character evidence, and analysis statistics. Agentic search uses the OpenAI Responses API with a local read-only MCP bridge over saved evidence, parallel tool calling, stop-word/stem/IDF ranking, and `neighbors=6` sequence inspection. All Python tests live in `tests/`. Database storage, local semantic embeddings (#4 in the roadmap), and cross-video semantic indexing remain planned; the architecture, parameters, and roadmap below describe both the implemented system and the thesis target.
+The local preprocessing pipeline, structured frame analysis, and React dashboard are implemented. Preprocessing registers videos, detects cuts, extracts frames/audio, matches anonymous characters locally, and transcribes speech. The `process/` stage analyzes labeled, optimized frames with GPT-6 Luna via **Batch** jobs, **immediate Standard** Responses requests, or **immediate Flex** (`service_tier: flex`) for half of Standard pricing. Character descriptions include appearance, visible actions, expressions, and cautious emotion interpretations. The `postprocess/` dashboard uploads videos, runs explicitly selected stages with live progress (using Standard by default, or Flex when toggled in **Settings/Admin**), and browses saved scenes, transcripts, character evidence, and analysis statistics. Agentic search uses the OpenAI Responses API with a local read-only MCP bridge over saved evidence, parallel tool calling, stop-word/stem/IDF ranking, and `neighbors=6` sequence inspection. All Python tests live in `tests/`. Evidence and agent telemetry persist as JSON under `data/<video_id>/` (no FastAPI, PostgreSQL, or pgvector in this prototype). Local semantic embeddings (#4 in the roadmap) and cross-video indexing remain optional thesis extensions; the architecture, parameters, and roadmap below describe both the implemented system and longer-term targets.
 
 ## Quick start: open the website
 
@@ -67,28 +67,29 @@ Expensive transcription and visual analysis happen during ingestion. Questions r
 | Component | Responsibility |
 | --- | --- |
 | React frontend | Video upload, processing progress, library, search/chat, and timestamped playback |
-| Python backend | Video management, processing jobs, metadata, media access, and retrieval |
-| Background worker | Audio/frame extraction, transcription, visual analysis, segmentation, and indexing |
-| Media storage | Original videos, extracted audio, selected frames, and thumbnails |
-| Database and search index | Metadata, transcripts, visual observations, segments, embeddings, and job state |
-| MCP interface | Expose retrieval functions as tools for the AI |
-| OpenAI APIs | Visual analysis, embeddings if selected, and answers based on retrieved evidence |
+| Python server (`postprocess/serve.py`) | HTTP API, static UI, subprocess stage control, media byte-range serving, agent search |
+| CLI stages (`preprocessing/`, `process/`) | Audio/frame extraction, transcription, visual analysis, and JSON persistence |
+| Media storage | Original videos, extracted audio, selected frames, and thumbnails under `data/<video_id>/` |
+| JSON evidence store | Manifests, scenes, transcripts, analysis, and per-request agent telemetry on disk |
+| Local MCP bridge (`postprocess/retrieval.py`) | Read-only project-scoped tools; JSON-RPC at `POST /api/videos/<id>/mcp` |
+| Agent search (`postprocess/agent_search.py`) | OpenAI Responses loop executing MCP tools in-process (no remote MCP server) |
+| OpenAI APIs | Visual analysis and grounded answers from retrieved evidence |
 
-### Proposed stack
+### Implemented stack (local prototype)
 
-| Layer | Initial choice |
+| Layer | Choice |
 | --- | --- |
-| Frontend | React and TypeScript |
-| Backend | Python and FastAPI |
-| Media processing | FFmpeg |
-| Database | PostgreSQL with pgvector and keyword search |
-| Media storage | Local filesystem initially; object storage can be added later |
-| Processing | Separate worker process backed by persistent database jobs |
-| Agent integration | OpenAI Responses API with remote MCP tools |
+| Frontend | React and TypeScript (Vite build served by Python) |
+| Backend | Python `ThreadingHTTPServer` and hand-written JSON routes |
+| Retrieval | `postprocess/retrieval.py` over JSON files; lexical `search_video_segments` with stop-word/stem/IDF ranking |
+| Agent integration | OpenAI Responses API + in-process MCP dispatch (same tool schema as Streamable HTTP MCP) |
+| Media processing | FFmpeg via preprocessing CLI |
+| Persistence | Per-video folders under `data/`; progress and results in JSON (no database) |
+| Processing | Explicit dashboard or CLI stage launches; subprocess output streamed into the UI |
 
-The backend, worker, and MCP interface share a Python codebase. REST endpoints and MCP tools call the same retrieval services. Processing runs outside browser requests and continues when the browser closes.
+FastAPI, PostgreSQL, pgvector, a separate background worker database, and remote MCP are not part of this repository's implementation. REST-shaped routes and MCP tools share the same `VideoEvidence` retrieval code. Processing continues when the browser closes because CLI stages write checkpoints to disk.
 
-These are baseline technology choices. Transcription and embedding providers, models, sampling settings, and segmentation parameters will be selected through evaluation.
+Transcription, frame-analysis models, sampling settings, and segmentation parameters were selected through evaluation on this stack. Optional **future** work: embedding-backed 1-hop semantic retrieval (roadmap #4), not required for the current lexical MCP bridge.
 
 ## Video ingestion flow
 
@@ -103,8 +104,7 @@ flowchart TD
     K --> G[Structured visual analysis with character IDs]
     F --> H[Build timestamped segments]
     G --> H
-    H --> I[Generate embeddings and update indexes]
-    I --> J[Video becomes searchable]
+    H --> J[Video becomes searchable via saved JSON evidence]
 ```
 
 ### 1. Register the video
@@ -143,7 +143,7 @@ Retain the original transcript records and frame observations. Segmentation can 
 
 ### 6. Index the evidence
 
-Store segment text and embeddings alongside keyword-searchable content and timestamps. Initially, visual semantic search uses embeddings of generated visual descriptions. Direct image embeddings can be evaluated later.
+The implemented prototype stores searchable scene analysis, transcripts, and agent-request telemetry as JSON files. Keyword search runs in `search_video_segments` over allowed visual fields (and optional dialogue). **Optional future work:** segment embeddings for hybrid lexical + semantic retrieval (roadmap #4); direct image embeddings can be evaluated later.
 
 ## Processing many frames
 
@@ -210,8 +210,34 @@ The Python endpoint `POST /api/videos/<video_id>/search` runs a bounded Response
 3. **Agentic MCP Bridge & Search (`postprocess/agent_search.py`, `postprocess/retrieval.py`):**
    * **Stateless Responses loop (`store=False`, `parallel_tool_calls=True`, `MAX_ROUNDS=8`, `MAX_CALLS=24`, `max_output_tokens=1600`):** `tool_choice="required"` on turn 0 prevents answering from priors without inspecting evidence; `parallel_tool_calls=True` lets the model issue up to 3 visual synonym queries in round 1 (1 round-trip instead of 3); on the final round (`turn == MAX_ROUNDS - 1`), `tool_choice="none"` forces a grounded answer from already-retrieved scenes instead of failing at the step limit.
    * **Why `neighbors=6` in `get_segment_context`:** Single-frame VLM descriptions are literal (e.g., *"leaning dramatically backward on a greenish paved surface"* in `scene_1859`) and do not contain film jargon (`"bullet time"`) or character names (`"Neo"`). When a keyword search lands on a nearby action beat (e.g., `scene_1852` or `scene_1854` with `"motion-blurred"` / `"rooftop"`), `neighbors=2` stopped 3 scenes short of `scene_1859`. Widening `neighbors` to `6` lets the agent inspect 13 surrounding scenes in a single call to pinpoint the climax.
-   * **Lexical ranking (`search_video_segments`):** Strips generic query words (`scene`, `time`, `moment`, `video`, etc.), applies lightweight suffix stemming (`ing`, `ed`, `es`, `s` for ≥4-char tokens so `bullets` ↔ `bullet`, `dodging` ↔ `dodge`, `leaning` ↔ `lean`), scores rare terms higher via IDF (`1 / (1 + df)`), adds a `+0.5` bonus per match in `visual_summary`/`visible_actions`, and adds `+2.0` for exact phrase matches.
-   * **Grounding & telemetry:** Every cited `scene_id` (both in `scene_ids` and inline in `text`) must exist in `evidence.by_id` and have been returned by a tool call (`seen` set) during that session. Exact per-round `input_tokens`, `output_tokens`, `cached_tokens`, and `estimated_cost_usd` are saved in `data/<video_id>/agent_requests/<request_id>.json`.
+   * **Lexical ranking (`search_video_segments`):** Strips generic query words (`scene`, `time`, `moment`, `video`, etc.), then matches whole tokens by English Snowball stem (see below). Scores rare stems higher via IDF (`1 / (1 + df)`), adds a `+0.5` bonus per match in `visual_summary`/`visible_actions`, and adds `+2.0` when the stemmed query phrase appears in order.
+   * **Grounding & telemetry:** Every cited `scene_id` (both in `scene_ids` and inline in `text`) must exist in `evidence.by_id` and have been returned by a tool call (`seen` set) during that session. Per-round and request-total `input_tokens`, `output_tokens`, `cached_input_tokens`, and `estimated_cost_usd` (cache-aware at $0.01/M cached vs $0.10/M uncached input for GPT-6 Luna) are saved in `data/<video_id>/agent_requests/<request_id>.json`.
+
+#### English Snowball stemmer
+
+`search_video_segments` is keyword search, not embeddings. Scene descriptions and the agent's queries rarely use the same inflection: a frame may say "People dodge incoming debris" or "Athletes run laps" while the question says "dodging" or "running". Exact string match misses those, and a raw substring match is worse in the other direction (`man` hits `woman`).
+
+The retrieval code uses the English Snowball stemmer from the pure-Python package `snowballstemmer` (pinned in `requirements.txt`). Snowball is the same algorithm family as Porter, published by the Snowball project. It does not look words up in a dictionary and it does not download a model. For each whole token it returns one short stem. The query token and the scene token match only when those stems are equal. Stems are computed once per scene when the project evidence loads, and again once per query word at search time, then reused for IDF, ranking, and the phrase bonus.
+
+What that buys:
+
+- Verb and noun inflections line up. `dodge`, `dodges`, `dodged`, and `dodging` share a stem, as do `house`/`houses`, `bullet`/`bullets`, `run`/`running`, and `sit`/`sitting` (including the doubled consonant in `running` and `sitting`).
+- Matching stays on whole tokens from the allowed text values (`visual_summary`, `setting`, `objects`, `subjects`, `visible_actions`, character actions, and dialogue only when `include_dialogue` is true). JSON field names such as `setting` or `visible_actions` are not searchable text, so a query that is only the word `setting` does not hit every analysed scene.
+- Nearby but different words stay different. `car` does not match `care`, `hat` does not match `hate`, `dog` does not match `doge`, and `man` does not match `woman`. An earlier experiment that invented extra spellings (`car` + `e`, and so on) created those false hits; comparing one stem on both sides does not.
+
+Examples, query against saved scene text:
+
+| Query | Scene text | Match |
+| --- | --- | --- |
+| `dodging` | People dodge incoming debris | yes |
+| `houses` | a house on the corner | yes |
+| `running` | Athletes run laps | yes |
+| `sitting` | Students sit quietly | yes |
+| `man` | a woman in the kitchen | no |
+| `car` | Drivers care for the vehicle | no |
+| `setting` | (the word appears only as a JSON field name) | no |
+
+Snowball is deliberately small, so some cases stay wrong and the agent is expected to try another wording. Irregulars do not collapse (`go` does not match `went`, `leaf` does not match `leaves`). A few unrelated words share a stem (`generator` and `generation`). It also cannot bridge a paraphrase with no shared stem (`bullet time` still needs the literal posture words, which is what `neighbors=6` and synonym queries are for).
 
 The request includes the scene and source time from when typing began, so literal filtering does not change what "this room" refers to. Every tool stays inside the selected project. The agent can try synonyms and inspect summaries; this version has no vector index. Descriptions may not distinguish similar rooms, and sampled evidence can miss events. Search returns up to 10 best matches, even for requests for "all" scenes. Retrieval pages are capped at 10 scenes; additional pages and full context are requested only as needed. These results do not claim exhaustive coverage.
 
@@ -254,7 +280,7 @@ The first caps the JSON text from one tool result; the second caps the total ret
 
 ### Future Option (#4): Hybrid Lexical + Local Semantic Embeddings
 
-Currently, `search_video_segments` is purely lexical (stop-word filtering + suffix stemming + IDF + action-field boost). A planned thesis extension is adding a `semantic_search_scenes` MCP tool backed by embeddings of `visual_summary + visible_actions`:
+Currently, `search_video_segments` is purely lexical (stop-word filtering + English Snowball stems + IDF + action-field boost). A planned thesis extension is adding a `semantic_search_scenes` MCP tool backed by embeddings of `visual_summary + visible_actions`:
 
 * **Pros:** Bridges conceptual gaps with zero keyword overlap (e.g., `"bullet time"` → `"leaning dramatically backward"`), often resolves queries in 1 hop with fewer agent rounds/tokens, and enables a direct thesis ablation comparing *pure lexical MCP* vs. *hybrid lexical + semantic MCP*.
 * **Cons:** Requires an extra indexing step (local `sentence-transformers` model weights or OpenAI Embeddings API calls), index synchronization whenever `scenes_analysis.json` changes, additional vector-search dependencies in a currently pure-JSON retrieval module, and less transparent ranking than deterministic IDF scoring.
@@ -734,6 +760,12 @@ Cost estimates use GPT-6 Luna Standard rates verified on November 19, 2026: inpu
 Exit codes: `0` for a successful dry run, completed analysis, or pending submission; `2` for a snapshot containing failed/refused frames; `1` for a fatal error; `130` for interruption.
 
 ### Tests
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -v
+```
+
+Equivalent explicit discovery from the repository root:
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -t . -s tests -p "test_*.py" -v

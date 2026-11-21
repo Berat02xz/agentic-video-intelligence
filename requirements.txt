@@ -8,6 +8,9 @@ av==16.1.0
 faster-whisper==1.2.1
 imageio-ffmpeg==0.6.0
 
+# English Snowball stemmer for lexical scene search (pure Python, no model weights).
+snowballstemmer==3.1.1
+
 # Structured frame analysis, image resizing, configuration, and per-video locking.
 openai==3.29.0
 pydantic==2.14.1
