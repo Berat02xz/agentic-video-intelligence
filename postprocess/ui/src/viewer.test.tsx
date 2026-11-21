@@ -100,6 +100,7 @@ describe("agentic search", () => {
     fireEvent.submit(screen.getByRole("form", { name: "Search video context" }))
     const citation = await screen.findByRole("button", { name: "Go to Scene 03 at 00:20" })
     expect(document.querySelector(".agent-response img")).toBeNull()
+    await waitFor(() => expect(within(screen.getByRole("region", { name: "Scene timeline" })).getAllByRole("button", { name: /^Jump to/ })).toHaveLength(1))
     fireEvent.click(citation)
     await waitFor(() => expect(node.currentTime).toBe(20))
     expect(screen.getByRole("region", { name: "Agent response" })).toBeTruthy()

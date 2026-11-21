@@ -205,13 +205,19 @@ export default function App() {
     return { phase: debug.agent, preview: true, events: previewEvents, result: { kind: debug.agent, scene_ids: ids,
       text: debug.agent === "scenes" ? "These scenes match the room in the current scene." : `The saved evidence places the event in ${ids[0] || "the current scene"}. ${ids[1] ? `The next appearance is ${ids[1]}.` : ""} These references open the original moments in your video.` } }
   }, [debug.agent, agentSearch.state, scenes])
-  const agentCandidates = useMemo(() => {
-    if (agent.phase !== "scenes" || !agent.result) return scenes
+  const agentFilterIds = useMemo(() => {
+    if (!agent.result) return null
     const ids = new Set(agent.result.scene_ids)
-    return scenes.filter(s => ids.has(s.source.scene_id))
-  }, [scenes, agent.phase, agent.result])
+    for (const match of agent.result.text.matchAll(/\bscene_[A-Za-z0-9_-]+\b/g)) ids.add(match[0])
+    if (agent.phase === "scenes" || ids.size > 0) return ids
+    return null
+  }, [agent.phase, agent.result])
+  const agentCandidates = useMemo(() => {
+    if (!agentFilterIds) return scenes
+    return scenes.filter(s => agentFilterIds.has(s.source.scene_id))
+  }, [scenes, agentFilterIds])
   const { filtered, counts, appliedQuery, appliedFilters: localFilters, pending: searchPending } = useSceneSearch(agentCandidates, agent.result ? "" : query, characters, scope)
-  const appliedFilters = localFilters || agent.phase === "scenes"
+  const appliedFilters = localFilters || Boolean(agentFilterIds)
   const statusPreview = useMemo(() => previewProcessing(debug), [debug])
   const hasFilters = Boolean(query.trim() || characters.length || scope !== "all" || agent.result)
   const selectScene = useCallback((item: Scene) => {
@@ -314,9 +320,9 @@ export default function App() {
           pending: searchPending, onReset: resetFilters, disabled: loading || !scene, controlsVisible: Boolean(hasFrames && !preparing && !loading && scene), panelOpen: Boolean(panel),
           onPlayHost: setPlayHost, onActionsHost: setActionsHost, characterCount: characters.length, beam: debug.beam,
           timelineVisible: !debug.hideTimeline && hasFrames && !loading && Boolean(scene), onHideTimeline: hideTimeline,
-          agent, onSend: sendAgent, onDismissAgent: resetFilters, agentScenes: scenesById, onAgentScene: goToAgentScene }} />} timeline={!loading && hasFrames && scenes.length > 0 && (!debug.hideTimeline || panel === "characters") && <SceneTimeline active={!panel || panel === "characters"} key={`timeline-${videoId}`} scenes={filtered} total={scenes.length} searchActive={Boolean(appliedQuery.trim()) || agent.phase === "scenes"} scene={scene} time={playbackTime} videoId={videoId} loopSceneId={loopSceneId} onSelect={selectScene} onLoop={loopScene} onSeek={seekTo} onReset={resetFilters} player={media} />}>
+          agent, onSend: sendAgent, onDismissAgent: resetFilters, agentScenes: scenesById, onAgentScene: goToAgentScene }} />} timeline={!loading && hasFrames && scenes.length > 0 && (!debug.hideTimeline || panel === "characters") && <SceneTimeline active={!panel || panel === "characters"} key={`timeline-${videoId}`} scenes={filtered} total={scenes.length} searchActive={Boolean(appliedQuery.trim()) || Boolean(agentFilterIds)} scene={scene} time={playbackTime} videoId={videoId} loopSceneId={loopSceneId} onSelect={selectScene} onLoop={loopScene} onSeek={seekTo} onReset={resetFilters} player={media} />}>
       {activePanel => activePanel === "scenes" ? <SceneBrowser scenes={filtered} total={scenes.length} videoId={videoId} activeId={scene?.source.scene_id || ""} loading={loading}
-        searchActive={Boolean(appliedQuery.trim()) || agent.phase === "scenes"} characters={characters} scope={scope} counts={counts} pending={searchPending}
+        searchActive={Boolean(appliedQuery.trim()) || Boolean(agentFilterIds)} characters={characters} scope={scope} counts={counts} pending={searchPending}
         onScope={value => { revealTimeline(); setScope(value) }} onCharacter={filterCharacter} onSelect={selectScene} onReset={resetFilters} />
         : activePanel === "characters" ? <CharacterWeb scenes={scenes} videoId={videoId} references={references} selected={characters} onCharacter={filterCharacter} />
         : <div className="dock-analytics @container/main"><div className="analysis-heading"><h1>Analysis overview</h1></div>
