@@ -6,6 +6,12 @@ import re
 from .retrieval import STOP_WORDS, canonical_stem, content_tokens, searchable_parts, stem_sequence
 
 ANSWER_KEYS = frozenset({"kind", "text", "scene_ids", "found"})
+PREMISE_COVERAGE_MIN = 0.5
+QUESTION_STOP_WORDS = frozenset({
+    "clip", "clips", "describe", "did", "does", "explain", "film", "find", "give", "happen", "happens",
+    "happened", "list", "me", "moment", "moments", "movie", "part", "parts", "scene", "scenes", "show",
+    "summarize", "tell", "video", "videos", "what", "when", "where", "which", "who", "why",
+})
 
 
 def parse_answer_payload(text: str) -> dict:
@@ -36,7 +42,8 @@ def grounding_issue(value: dict, evidence, seen: set[str]) -> str | None:
 
 
 def question_stems(question: str) -> set[str]:
-    words = [word for word in re.findall(r"\w+", question.casefold()) if word not in STOP_WORDS and len(word) > 2]
+    skip = STOP_WORDS | QUESTION_STOP_WORDS
+    words = [word for word in re.findall(r"\w+", question.casefold()) if word not in skip and len(word) > 2]
     return {canonical_stem(word) for word in words}
 
 
@@ -56,12 +63,12 @@ def premise_issue(value: dict, question: str, evidence) -> str | None:
         if value.get("kind") == "scenes":
             return "When found is true, cite scene IDs that support the answer."
         return None
-    stems = question_stems(question)
+    content_stems = question_stems(question)
     film_stems: set[str] = set()
     for scene in evidence.scenes:
         film_stems |= scene_evidence_stems(evidence, scene["scene_id"])
-    anchored = stems & film_stems
-    if len(stems) < 2 and len(anchored) < 1:
+    anchored = content_stems & film_stems
+    if len(anchored) < 2:
         return None
     union: set[str] = set()
     for scene_id in cited:
@@ -69,8 +76,8 @@ def premise_issue(value: dict, question: str, evidence) -> str | None:
             union |= scene_evidence_stems(evidence, scene_id)
     if not union:
         return None
-    overlap = anchored & union
-    if anchored and len(overlap) < len(anchored):
+    coverage = len(anchored & union) / len(anchored)
+    if coverage < PREMISE_COVERAGE_MIN:
         return (
             "Retrieved scenes do not support the question's premise with enough overlapping evidence. "
             "Search again, adjust the question, or answer with found=false and no scene citations."

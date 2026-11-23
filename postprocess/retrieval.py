@@ -15,7 +15,7 @@ STOP_WORDS = frozenset({
 })
 
 TIME_UNBOUNDED = 10_000_000.0
-WEAK_VISUAL_SCORE = 10.0
+WEAK_VISUAL_COVERAGE = 0.6
 
 
 _STEMMER = snowballstemmer.stemmer("english")
@@ -91,6 +91,34 @@ def phrase_in_sequence(sequence: tuple[str, ...], phrase: tuple[str, ...]) -> bo
     return any(sequence[start:start + width] == phrase for start in range(len(sequence) - width + 1))
 
 
+def query_content_words(query: str) -> list[str]:
+    raw_words = set(re.findall(r"\w+", query.casefold()))
+    content_words = raw_words - STOP_WORDS
+    return sorted(content_words or raw_words)
+
+
+def top_visual_matched_count(query: str, visual_ranked: list[tuple[float, dict]]) -> int:
+    words = query_content_words(query)
+    if not words or not visual_ranked:
+        return 0
+    stems = visual_ranked[0][1]["search_index"]["visual_stems"]
+    return sum(1 for word in words if canonical_stem(word) in stems)
+
+
+def weak_visual_ranking(query: str, visual_ranked: list[tuple[float, dict]]) -> bool:
+    words = query_content_words(query)
+    if not visual_ranked:
+        return True
+    if not words:
+        return False
+    if len(words) == 1:
+        return False
+    matched = top_visual_matched_count(query, visual_ranked)
+    if matched < len(words):
+        return True
+    return matched / len(words) < WEAK_VISUAL_COVERAGE
+
+
 def scenes_in_time_window(scenes, time_min: float, time_max: float):
     if time_min <= 0 and time_max >= TIME_UNBOUNDED:
         return scenes
@@ -98,9 +126,7 @@ def scenes_in_time_window(scenes, time_min: float, time_max: float):
 
 
 def rank_query(scenes, query: str, *, include_dialogue: bool, dialogue_only: bool) -> list[tuple[float, dict]]:
-    raw_words = set(re.findall(r"\w+", query.casefold()))
-    content_words = raw_words - STOP_WORDS
-    words = content_words or raw_words
+    words = query_content_words(query)
     if not words:
         return []
     query_stems = {word: canonical_stem(word) for word in words}
@@ -287,7 +313,7 @@ class VideoEvidence:
                 scenes = ranked_scenes(rank_query(windowed, arguments["query"], include_dialogue=True, dialogue_only=False))
             else:
                 visual = rank_query(windowed, arguments["query"], include_dialogue=False, dialogue_only=False)
-                weak = not visual or visual[0][0] < WEAK_VISUAL_SCORE
+                weak = weak_visual_ranking(arguments["query"], visual)
                 if weak:
                     dialogue_hits = rank_query(windowed, arguments["query"], include_dialogue=True, dialogue_only=True)
                     scenes = merge_ranked(visual, dialogue_hits) if dialogue_hits else ranked_scenes(visual)

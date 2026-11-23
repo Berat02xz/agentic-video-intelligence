@@ -190,6 +190,21 @@ class AgentSearchTests(unittest.TestCase):
         self.assertEqual(visual["total"], 1)
         self.assertIn("dialogue", visual["scenes"][0])
 
+    def test_weak_visual_match_merges_dialogue_for_partial_query(self):
+        path = self.folder / "analysis/scenes_analysis.json"
+        frames = json.loads(path.read_text())["frames"]
+        frames[0]["analysis"].update({"visual_summary": "A bright red door", "setting": "Hallway", "objects": ["door"], "subjects": [], "visible_actions": []})
+        frames[0]["source"]["dialogue_context"] = []
+        frames[1]["analysis"].update({"visual_summary": "A plain office", "setting": "Office", "objects": [], "subjects": [], "visible_actions": []})
+        frames[1]["source"]["dialogue_context"] = [{"start_time": 20, "end_time": 22, "text": "You take the red pill or the blue pill"}]
+        frames[1]["source"]["scene_id"] = "scene_0002"
+        path.write_text(json.dumps({"frames": frames}))
+        evidence = VideoEvidence(self.folder)
+        result = evidence.call("search_video_segments", {"query": "red pill", "offset": 0, "limit": 10})
+        ids = [scene["scene_id"] for scene in result["scenes"]]
+        self.assertIn("scene_0002", ids)
+        self.assertIn("dialogue", result["scenes"][ids.index("scene_0002")])
+
     def test_time_window_filters_search_and_browse(self):
         raw = [{"scene_id": f"scene_{i:04d}", "start_time": i * 100, "end_time": i * 100 + 10} for i in range(3)]
         frames = [{"status": "completed", "source": {"scene_id": s["scene_id"]},
