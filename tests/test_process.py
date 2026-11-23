@@ -508,6 +508,32 @@ class ProcessTests(unittest.TestCase):
         with patch.dict("os.environ", {"OPENAI_FRAME_CONCURRENCY": "99"}):
             self.assertEqual(frame_concurrency(), 64)
 
+    def test_keyboard_interrupt_cancels_queued_frame_requests(self):
+        base = self.items()[0]
+        items = []
+        for index in range(12):
+            item = json.loads(json.dumps(base))
+            item["custom_id"] = f"custom_{index}"
+            item["source"] = {**item["source"], "scene_id": f"scene_{index + 1:04d}"}
+            items.append(item)
+        client = fake_client()
+        calls = {"n": 0}
+
+        def resilient(client, item, folder, settings, service_tier="standard"):
+            calls["n"] += 1
+            time.sleep(0.15)
+            return MagicMock(model_dump=MagicMock(return_value=response(f"resp_{calls['n']}")))
+
+        def as_completed_interrupt(futures):
+            time.sleep(0.03)
+            raise KeyboardInterrupt()
+
+        with patch("process.analyze_frames.create_response_resilient", side_effect=resilient):
+            with patch("process.analyze_frames.as_completed", side_effect=as_completed_interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_immediate(client, items, self.folder, self.settings, concurrency=1)
+        self.assertLess(calls["n"], len(items))
+
     def test_refusal_is_reused_until_force_is_explicit(self):
         client = fake_client()
         body = {**response(), "output": [{"type": "message", "content": [{"type": "refusal"}]}]}

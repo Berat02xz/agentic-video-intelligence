@@ -72,6 +72,17 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(state["total"], 10)
         self.assertIn("transcription", state["completed_phases"])
 
+    def test_parallel_analysis_start_lines_do_not_advance_done(self):
+        state = {"status": "running", "phase": "inspection", "completed_phases": []}
+        progress = Progress(self.folder, state)
+        progress.consume("[3/4] 8 frames need requests; 2 cached")
+        for index in range(1, 9):
+            progress.consume(f"Analyzing frame {index}/8: scene_{index:04d}")
+        self.assertEqual(state["done"], 2)
+        progress.consume('API_METRICS {"requests_sent": 8, "responses_received": 3, "estimated_cost_usd": 0.0}')
+        self.assertEqual(state["done"], 5)
+        self.assertEqual(state["responses_received"], 3)
+
     def test_new_face_portraits_publish_immediately_and_remain_bounded(self):
         state = {"status": "running", "phase": "faces", "stage": "faces"}
         progress = Progress(self.folder, state)

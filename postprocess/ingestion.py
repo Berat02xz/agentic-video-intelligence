@@ -202,6 +202,8 @@ class Progress:
                 if (type(sent) is int and type(received) is int and 0 <= received <= sent
                         and (cost is None or (type(cost) in {int, float} and math.isfinite(cost) and cost >= 0))):
                     self.state.update(requests_sent=sent, responses_received=received, estimated_cost_usd=cost)
+                    if self.state.get("phase") == "analysis" and self.state.get("total") is not None:
+                        self.state["done"] = min(self.state["total"], self.cached + received)
                     api_metrics = True
             except (ValueError, KeyError, TypeError):
                 pass
@@ -244,8 +246,11 @@ class Progress:
             self.phase("analysis"); self.cached = int(match[2])
             self.state.update(done=self.cached, total=self.cached + int(match[1]))
         elif match := re.search(r"Analyzing frame (\d+)/(\d+)", line):
-            self.phase("analysis"); self.state.update(done=self.cached + int(match[1]) - 1, total=self.cached + int(match[2]))
-        elif re.search(r"scene_\d+: (completed|failed|refused), input=", line) and self.state.get("total"):
+            self.phase("analysis")
+            if self.cached + int(match[2]) != self.state.get("total"):
+                self.state.update(total=self.cached + int(match[2]))
+        elif (re.search(r"scene_\d+: (completed|failed|refused), input=", line)
+              and self.state.get("total") and self.state.get("requests_sent") is None):
             self.state["done"] = min(self.state["total"], (self.state.get("done") or 0) + 1)
         if "No audio track" in line or "Skipping transcription:" in line:
             self.state["message"] = "No speech track" if "no_audio" in line or "No audio track" in line else "Speech step skipped"

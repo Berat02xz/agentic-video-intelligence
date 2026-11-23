@@ -286,6 +286,8 @@ def run_immediate(
         with lock:
             sent += 1
         metrics()
+        if fatal_stop.is_set():
+            return
         try:
             body = create_response_resilient(client, item, folder, settings, service_tier).model_dump(mode="json")
         except OpenAIError as exception:
@@ -314,10 +316,21 @@ def run_immediate(
 
     metrics()
     LOGGER.info("Immediate analysis using %d parallel workers (%s tier)", workers, service_tier)
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="frame-analysis") as pool:
-        futures = [pool.submit(process, index, item) for index, item in enumerate(items, start=1)]
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="frame-analysis")
+    futures = [pool.submit(process, index, item) for index, item in enumerate(items, start=1)]
+    interrupted = False
+    try:
         for future in as_completed(futures):
             future.result()
+    except KeyboardInterrupt:
+        interrupted = True
+        fatal_stop.set()
+        for future in futures:
+            future.cancel()
+        metrics()
+        raise
+    finally:
+        pool.shutdown(wait=True, cancel_futures=interrupted)
     metrics()
     if fatal_error:
         raise RuntimeError(fatal_error[0])
