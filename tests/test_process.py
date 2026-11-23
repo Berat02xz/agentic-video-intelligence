@@ -7,6 +7,8 @@ request, network access, or model download is needed to run this suite.
 import base64
 import json
 import tempfile
+import threading
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -25,7 +27,8 @@ from process.analyze_frames import (
     analyze_frames, prepare_requests, publish_results, read_result, result_path, run_immediate, save_result,
 )
 from process.openai_client import (
-    Settings, api_error, create_client, create_response, estimate_cost, interpret_response,
+    Settings, FLEX_TIMEOUT_SECONDS, api_error, create_client, create_response,
+    create_response_resilient, estimate_cost, frame_concurrency, interpret_response,
     request_body, resource_unavailable, submit_batch, write_batch_files,
 )
 from process.schema import FrameAnalysis, response_format
@@ -376,10 +379,11 @@ class ProcessTests(unittest.TestCase):
 
     def test_immediate_results_resume_and_retrieval_keeps_full_speech(self):
         client = fake_client()
-        client.responses.create.side_effect = [
+        responses = iter([
             MagicMock(model_dump=MagicMock(return_value=response("resp_1"))),
             MagicMock(model_dump=MagicMock(return_value=response("resp_2", dialogue="They must leave."))),
-        ]
+        ])
+        client.responses.create.side_effect = lambda *args, **kwargs: next(responses)
         first = analyze_frames(self.folder, mode="immediate", client=client)
         second = analyze_frames(self.folder, mode="immediate", client=client)
         self.assertEqual(client.responses.create.call_count, 2)
@@ -393,32 +397,48 @@ class ProcessTests(unittest.TestCase):
     def test_live_api_metrics_distinguish_sends_replies_and_network_failures(self):
         items = self.items()
         client = fake_client()
-        client.responses.create.side_effect = [APIConnectionError(request=MagicMock()),
-            MagicMock(model_dump=MagicMock(return_value=response("resp_live", dialogue="Leave.")))]
-        with self.assertLogs("process.analyze_frames", level="INFO") as logs:
-            run_immediate(client, items, self.folder, self.settings)
+        attempts = {"n": 0}
+
+        def flaky_create(*args, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise APIConnectionError(request=MagicMock())
+            return MagicMock(model_dump=MagicMock(return_value=response("resp_live", dialogue="Leave.")))
+
+        with patch("process.openai_client.create_response", side_effect=flaky_create):
+            with patch("process.openai_client.time.sleep"):
+                with self.assertLogs("process.analyze_frames", level="INFO") as logs:
+                    run_immediate(client, items[:1], self.folder, self.settings, concurrency=1)
         metrics = [json.loads(line.split("API_METRICS ", 1)[1]) for line in logs.output if "API_METRICS " in line]
-        self.assertEqual([(value["requests_sent"], value["responses_received"]) for value in metrics],
-                         [(0, 0), (1, 0), (1, 0), (2, 0), (2, 1)])
+        self.assertEqual(metrics[-1]["requests_sent"], 1)
+        self.assertEqual(metrics[-1]["responses_received"], 1)
         self.assertGreater(metrics[-1]["estimated_cost_usd"], 0)
         client.responses.create.side_effect = APIStatusError("SECRET", response=MagicMock(status_code=401, headers={}), body={})
         with self.assertLogs("process.analyze_frames", level="INFO") as logs, self.assertRaisesRegex(RuntimeError, "HTTP 401"):
-            run_immediate(client, items[:1], self.folder, self.settings)
+            run_immediate(client, items[:1], self.folder, self.settings, concurrency=1)
         last = [json.loads(line.split("API_METRICS ", 1)[1]) for line in logs.output if "API_METRICS " in line][-1]
-        self.assertEqual(last, {"requests_sent": 1, "responses_received": 1, "estimated_cost_usd": 0.0})
+        self.assertEqual(last["requests_sent"], 1)
+        self.assertEqual(last["responses_received"], 1)
+        self.assertEqual(last["estimated_cost_usd"], 0.0)
 
     def test_transient_failure_preserves_success_and_only_retries_failed_frame(self):
         client = fake_client()
-        client.responses.create.side_effect = [
-            APIConnectionError(request=MagicMock()),
-            MagicMock(model_dump=MagicMock(return_value=response("resp_2", dialogue="Leave."))),
-        ]
-        first = analyze_frames(self.folder, mode="immediate", client=client)
+        attempts = {"n": 0}
+
+        def flaky(*args, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] <= 5:
+                raise APIConnectionError(request=MagicMock())
+            if attempts["n"] == 6:
+                return MagicMock(model_dump=MagicMock(return_value=response("resp_2", dialogue="Leave.")))
+            return MagicMock(model_dump=MagicMock(return_value=response("resp_3")))
+
+        client.responses.create.side_effect = flaky
+        first = analyze_frames(self.folder, mode="immediate", client=client, concurrency=1)
         self.assertEqual(first["failed"], 1)
-        client.responses.create.side_effect = [MagicMock(model_dump=MagicMock(return_value=response("resp_3")))]
-        second = analyze_frames(self.folder, mode="immediate", client=client)
+        second = analyze_frames(self.folder, mode="immediate", client=client, concurrency=1)
         self.assertEqual(second["completed"], 2)
-        self.assertEqual(client.responses.create.call_count, 3)
+        self.assertEqual(client.responses.create.call_count, 7)
         self.assertEqual(second["unpriced_attempts"], 1)
 
     def test_authentication_failure_stops_remaining_requests(self):
@@ -426,11 +446,67 @@ class ProcessTests(unittest.TestCase):
         client.responses.create.side_effect = APIStatusError(
             "SECRET_KEY", response=MagicMock(status_code=401, headers={}), body={})
         with self.assertRaisesRegex(RuntimeError, "HTTP 401"):
-            analyze_frames(self.folder, mode="immediate", client=client)
+            analyze_frames(self.folder, mode="immediate", client=client, concurrency=1)
         self.assertEqual(client.responses.create.call_count, 1)
         saved = load_json(self.folder / "analysis" / "scenes_analysis.json")
         self.assertEqual(saved["summary"]["pending"], 1)
         self.assertNotIn("SECRET_KEY", json.dumps(saved))
+
+    def test_parallel_preserves_scene_order_in_snapshot(self):
+        items = self.items()
+        client = fake_client()
+        calls = {"n": 0}
+
+        def slow(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                time.sleep(0.08)
+            return MagicMock(model_dump=MagicMock(return_value=response(f"resp_{calls['n']}")))
+
+        client.responses.create.side_effect = slow
+        run_immediate(client, items, self.folder, self.settings, concurrency=2)
+        publish_results(self.folder, items)
+        saved = load_json(self.folder / "analysis" / "scenes_analysis.json")
+        self.assertEqual([frame["source"]["scene_id"] for frame in saved["frames"]],
+                         [item["source"]["scene_id"] for item in items])
+
+    def test_parallel_failure_isolation_continues_other_frames(self):
+        items = self.items()
+        client = fake_client()
+        client.responses.create.side_effect = (
+            [APIConnectionError(request=MagicMock())] * 5
+            + [MagicMock(model_dump=MagicMock(return_value=response("resp_ok", dialogue="Leave.")))]
+        )
+        run_immediate(client, items, self.folder, self.settings, concurrency=1)
+        summary = publish_results(self.folder, items)
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["completed"], 1)
+
+    def test_resilient_response_retries_transient_errors(self):
+        item = self.items()[0]
+        client = fake_client()
+        client.responses.create.side_effect = [
+            APIConnectionError(request=MagicMock()),
+            MagicMock(model_dump=MagicMock(return_value=response("resp_retry"))),
+        ]
+        with patch("process.openai_client.time.sleep"):
+            result = create_response_resilient(client, item, self.folder, self.settings)
+        self.assertEqual(result.model_dump.return_value["id"], "resp_retry")
+        self.assertEqual(client.responses.create.call_count, 2)
+
+    def test_flex_immediate_client_uses_long_timeout(self):
+        item = self.items()[0]
+        client = MagicMock()
+        flex_client = MagicMock()
+        flex_client.responses.create.return_value = MagicMock(model_dump=MagicMock(return_value=response("resp_flex")))
+        client.with_options.return_value = flex_client
+        create_response(client, item, self.folder, self.settings, "flex")
+        client.with_options.assert_called_with(timeout=FLEX_TIMEOUT_SECONDS)
+
+    def test_frame_concurrency_env_and_cap(self):
+        self.assertEqual(frame_concurrency(4), 4)
+        with patch.dict("os.environ", {"OPENAI_FRAME_CONCURRENCY": "99"}):
+            self.assertEqual(frame_concurrency(), 64)
 
     def test_refusal_is_reused_until_force_is_explicit(self):
         client = fake_client()

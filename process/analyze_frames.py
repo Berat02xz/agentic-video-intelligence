@@ -6,7 +6,9 @@ import json
 import logging
 import math
 import os
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,8 +21,9 @@ from preprocessing.storage import file_hash, load_json, save_json
 
 from .images import optimize_frame
 from .openai_client import (
-    Settings, TERMINAL_BATCH_STATES, api_error, create_client, create_response, estimate_cost,
-    interpret_response, request_body, resource_unavailable, submit_batch, write_batch_files,
+    Settings, TERMINAL_BATCH_STATES, api_error, create_client, create_response_resilient,
+    estimate_cost, frame_concurrency, interpret_response, request_body, resource_unavailable,
+    submit_batch, write_batch_files,
 )
 from .schema import PROMPT, PROMPT_VERSION, SCHEMA_VERSION, parse_analysis, response_format, validate_character_links
 
@@ -257,42 +260,67 @@ def publish_results(folder: Path, items: list[dict], pending_ids: set | None = N
     return summary
 
 
-def run_immediate(client, items: list[dict], folder: Path, settings: Settings, *, service_tier: str = "standard") -> None:
-    """Process sequentially. Flex keeps the same schema and adds capacity retries."""
+def run_immediate(
+    client, items: list[dict], folder: Path, settings: Settings, *,
+    service_tier: str = "standard", concurrency: int | None = None,
+) -> None:
+    """Process frames with a bounded worker pool. Output order follows scenes.json."""
     mode = "flex" if service_tier == "flex" else "immediate"
+    workers = frame_concurrency(concurrency)
+    lock = threading.Lock()
     sent = received = 0
     estimated_cost = 0.0
+    fatal_stop = threading.Event()
+    fatal_error: list[str] = []
 
     def metrics():
         LOGGER.info("API_METRICS %s", json.dumps({"requests_sent": sent, "responses_received": received,
-                    "estimated_cost_usd": round(estimated_cost, 8) if estimated_cost is not None else None}, allow_nan=False))
+                    "estimated_cost_usd": round(estimated_cost, 8) if estimated_cost is not None else None,
+                    "concurrency": workers}, allow_nan=False))
 
-    metrics()
-    for index, item in enumerate(items, start=1):
+    def process(index: int, item: dict) -> None:
+        nonlocal sent, received, estimated_cost
+        if fatal_stop.is_set():
+            return
         LOGGER.info("Analyzing frame %d/%d (%s): %s", index, len(items), mode, item["source"]["scene_id"])
-        sent += 1
+        with lock:
+            sent += 1
         metrics()
         try:
-            body = create_response(client, item, folder, settings, service_tier).model_dump(mode="json")
+            body = create_response_resilient(client, item, folder, settings, service_tier).model_dump(mode="json")
         except OpenAIError as exception:
-            if isinstance(exception, APIStatusError):
-                received += 1
+            counted = isinstance(exception, APIStatusError)
+            with lock:
+                if counted:
+                    received += 1
             metrics()
             error, fatal = api_error(exception)
             save_result(folder, item, settings, mode, error=error)
-            if service_tier == "flex" and resource_unavailable(exception):
-                raise RuntimeError(
-                    "Flex processing is temporarily unavailable after retries. "
-                    "Rerun to retry this frame, or choose Standard."
-                ) from None
             if fatal:
-                raise RuntimeError(error) from None
-        else:
+                fatal_stop.set()
+                with lock:
+                    if not fatal_error:
+                        fatal_error.append(error)
+            return
+        with lock:
             received += 1
             cost = estimate_cost(body["usage"], settings.model, mode) if isinstance(body.get("usage"), dict) else None
-            estimated_cost = estimated_cost + cost if estimated_cost is not None and cost is not None else None
-            metrics()
-            save_result(folder, item, settings, mode, body=body)
+            if estimated_cost is not None and cost is not None:
+                estimated_cost += cost
+            elif cost is None:
+                estimated_cost = None
+        metrics()
+        save_result(folder, item, settings, mode, body=body)
+
+    metrics()
+    LOGGER.info("Immediate analysis using %d parallel workers (%s tier)", workers, service_tier)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="frame-analysis") as pool:
+        futures = [pool.submit(process, index, item) for index, item in enumerate(items, start=1)]
+        for future in as_completed(futures):
+            future.result()
+    metrics()
+    if fatal_error:
+        raise RuntimeError(fatal_error[0])
 
 
 def collect_batches(client, manifest: dict, folder: Path, persist) -> None:
@@ -349,7 +377,7 @@ def collect_batches(client, manifest: dict, folder: Path, persist) -> None:
 def analyze_frames(
     source: Path, *, data_dir: Path = PROJECT_ROOT / "data", settings: Settings = Settings(),
     mode: str = "batch", limit: int | None = None, dry_run: bool = False, force: bool = False,
-    service_tier: str = "standard", client=None,
+    service_tier: str = "standard", concurrency: int | None = None, client=None,
 ) -> dict:
     """Prepare, submit, or collect a video's analysis; never wait overnight in the CLI."""
     if mode not in {"batch", "immediate", "collect"}:
@@ -415,7 +443,8 @@ def analyze_frames(
                         owns_client = True
                     if mode == "immediate":
                         try:
-                            run_immediate(client, pending, folder, settings, service_tier=service_tier)
+                            run_immediate(client, pending, folder, settings,
+                                          service_tier=service_tier, concurrency=concurrency)
                         finally:
                             publish_results(folder, items)
                     else:
@@ -458,6 +487,7 @@ def main() -> int:
     parser.add_argument("--limit", type=int, help="Analyze only the first N frames for a small pilot")
     parser.add_argument("--dry-run", action="store_true", help="Prepare locally without an API key or paid requests")
     parser.add_argument("--force", action="store_true", help="Request new results even for cached or refused frames")
+    parser.add_argument("--concurrency", type=int, help="Immediate-mode worker count (default: OPENAI_FRAME_CONCURRENCY or 12)")
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO,
@@ -472,7 +502,7 @@ def main() -> int:
                               jpeg_quality=args.jpeg_quality, detail=args.detail,
                               max_output_tokens=args.max_output_tokens),
             mode=args.mode, limit=args.limit, dry_run=args.dry_run, force=args.force,
-            service_tier=args.service_tier,
+            service_tier=args.service_tier, concurrency=args.concurrency,
         )
     except KeyboardInterrupt:
         LOGGER.error("Interrupted. Rerun the same command to resume saved work.")

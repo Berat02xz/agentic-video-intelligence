@@ -20,6 +20,9 @@ TERMINAL_BATCH_STATES = {"completed", "failed", "expired", "cancelled"}
 # https://developers.openai.com/api/docs/guides/flex-processing
 FLEX_TIMEOUT_SECONDS = 900.0
 FLEX_ATTEMPTS = 5
+IMMEDIATE_MAX_ATTEMPTS = 5
+DEFAULT_FRAME_CONCURRENCY = 12
+RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,50 @@ class Settings:
             raise ValueError("Unsupported image detail.")
         if self.max_output_tokens <= 0:
             raise ValueError("Maximum output tokens must be positive.")
+
+
+def frame_concurrency(value: int | None = None) -> int:
+    if value is not None:
+        if value <= 0:
+            raise ValueError("Frame analysis concurrency must be positive.")
+        return min(value, 64)
+    try:
+        configured = int(os.environ.get("OPENAI_FRAME_CONCURRENCY", str(DEFAULT_FRAME_CONCURRENCY)))
+    except ValueError:
+        raise ValueError("OPENAI_FRAME_CONCURRENCY must be a positive integer.") from None
+    if configured <= 0:
+        raise ValueError("OPENAI_FRAME_CONCURRENCY must be a positive integer.")
+    return min(configured, 64)
+
+
+def should_retry_immediate(error: Exception) -> bool:
+    if isinstance(error, APIConnectionError):
+        return True
+    if isinstance(error, APIStatusError):
+        if resource_unavailable(error):
+            return True
+        return error.status_code in RETRYABLE_HTTP_STATUS
+    return False
+
+
+def backoff_seconds(attempt: int, error: Exception | None = None) -> float:
+    if isinstance(error, APIStatusError):
+        return retry_delay(attempt, error)
+    return min(60.0, float(2 ** attempt)) * (0.5 + random.random() * 0.5)
+
+
+def create_response_resilient(client, item: dict, folder: Path, settings: Settings, service_tier: str = "standard"):
+    """Responses call with layered retries for immediate parallel analysis workers."""
+    for attempt in range(IMMEDIATE_MAX_ATTEMPTS):
+        try:
+            return create_response(client, item, folder, settings, service_tier)
+        except Exception as error:
+            if not should_retry_immediate(error) or attempt + 1 == IMMEDIATE_MAX_ATTEMPTS:
+                raise
+            delay = backoff_seconds(attempt, error if isinstance(error, APIStatusError) else None)
+            LOGGER.info("Retrying %s after %s in %.1fs (attempt %d of %d)",
+                        item["source"]["scene_id"], type(error).__name__, delay, attempt + 2, IMMEDIATE_MAX_ATTEMPTS)
+            time.sleep(delay)
 
 
 def create_client() -> OpenAI:
