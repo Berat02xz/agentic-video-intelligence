@@ -1,6 +1,6 @@
 import unittest
 
-from postprocess.answer_validation import premise_issue, validation_failure
+from postprocess.answer_validation import premise_issue, validation_failure, ANSWER_KEYS
 
 
 class AnswerValidationTests(unittest.TestCase):
@@ -45,6 +45,30 @@ class AnswerValidationTests(unittest.TestCase):
         evidence = self.Evidence([])
         payload = {"kind": "answer", "text": "No evidence of driving.", "scene_ids": [], "found": False}
         self.assertIsNone(validation_failure(payload, "When does Neo drive a car?", evidence, set()))
+
+    def test_validation_ignores_premise_for_character_names(self):
+        evidence = self.Evidence([
+            {
+                "scene_id": "scene_0100",
+                "analysis": {
+                    "visual_summary": "Two figures sit at a restaurant table over a meal",
+                    "setting": "Restaurant",
+                    "objects": ["table"],
+                    "subjects": ["people"],
+                    "visible_actions": ["talking"],
+                    "character_actions": [],
+                },
+                "dialogue": [{"start_time": 0, "end_time": 2, "text": "Get my body back in a power plant"}],
+            },
+            {
+                "scene_id": "scene_0200",
+                "analysis": {"visual_summary": "Cypher and an agent in a restaurant", "objects": [], "subjects": [], "visible_actions": [], "character_actions": []},
+                "dialogue": [],
+            },
+        ])
+        answer = {"kind": "answer", "text": "Restaurant deal scene_0100", "scene_ids": ["scene_0100"], "found": True}
+        self.assertIsNotNone(premise_issue(answer, "Where does Cypher meet Agent Smith?", evidence))
+        self.assertIsNone(validation_failure(answer, "Where does Cypher meet Agent Smith?", evidence, {"scene_0100"}))
 
 
 if __name__ == "__main__":

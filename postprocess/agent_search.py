@@ -38,9 +38,11 @@ Use list_videos for exact duration. Browse ending scenes when an event is meant.
 For requests to find/show scenes return kind=scenes, found, and the matching scene_ids.
 For questions return kind=answer with concise plain text, found, and exact scene_ID references
 inline, e.g. scene_0001. Do not use Markdown links, HTML, or invented citations.
-Set found=false with empty scene_ids when saved evidence does not support the event asked
-about, when matches only loosely resemble the premise, or when a false premise is embedded
-in the question. Say clearly that nothing was found; do not hedge or answer as if it happened.
+Default to found=true and cite the best matching scenes. Character names never appear in
+frame evidence, so a missing name is not a reason for found=false; match the setting,
+action, objects or dialogue instead. Set found=false with empty scene_ids only when the
+asked event, line or object is clearly absent after searching, or the question's premise is
+contradicted by evidence (e.g. a different pill is taken). Then say nothing was found.
 Search uses OR keywords, not vector search. Frame descriptions are literal and do not
 contain film jargon or character names. Translate cinematic or plot queries into
 observable visuals, postures, clothing, objects, settings or actions (for example,
@@ -122,7 +124,7 @@ def search(folder: Path, question: str, current_scene_id: str | None, playback_t
             try:
                 response = client.responses.create(model=model, reasoning={"effort": "none"}, store=False,
                     instructions=PROMPT, input=inputs, tools=tools, parallel_tool_calls=True,
-                    tool_choice="required" if turn == 0 else "none" if (turn == MAX_ROUNDS - 1 and seen) else "auto",
+                    tool_choice="required" if turn == 0 else "none" if turn >= MAX_ROUNDS - 2 else "auto",
                     max_output_tokens=1600, text={"format": FORMAT})
             except Exception:
                 measured.update(status="failed", seconds=round(time.monotonic() - model_started, 3))
@@ -177,6 +179,7 @@ def search(folder: Path, question: str, current_scene_id: str | None, playback_t
                 raise ValueError("The model declined this request. Try another question about the video.")
             activity("validating", "Checking scene references")
             text = "".join(c["text"] for m in output if m.get("type") == "message" for c in m.get("content", []) if c.get("type") == "output_text")
+            value = None
             try:
                 value = parse_answer_payload(text)
             except (ValueError, TypeError, json.JSONDecodeError):
@@ -192,7 +195,12 @@ def search(folder: Path, question: str, current_scene_id: str | None, playback_t
                     }, ensure_ascii=False)})
                     activity("waiting", "Revising answer after validation", round=turn + 1)
                     continue
-                raise ValueError("The answer referenced unavailable evidence. Try rephrasing the question.") from None
+                if isinstance(value, dict) and set(value) == {"kind", "text", "scene_ids", "found"} and isinstance(value.get("scene_ids"), list):
+                    value["scene_ids"] = [s for s in value["scene_ids"] if isinstance(s, str) and s in seen and s in evidence.by_id]
+                    if not value["found"]:
+                        value["scene_ids"] = []
+                else:
+                    raise ValueError("The answer referenced unavailable evidence. Try rephrasing the question.") from None
             order = {s["scene_id"]: i for i, s in enumerate(evidence.scenes)}
             value["scene_ids"] = sorted(list(dict.fromkeys(value["scene_ids"]))[:10], key=order.__getitem__)
             return value | {"diagnostics": {"model": model, "reasoning": "none", "transport": "local MCP bridge",

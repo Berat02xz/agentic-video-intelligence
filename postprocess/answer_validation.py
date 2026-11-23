@@ -86,4 +86,6 @@ def premise_issue(value: dict, question: str, evidence) -> str | None:
 
 
 def validation_failure(value: dict, question: str, evidence, seen: set[str]) -> str | None:
-    return grounding_issue(value, evidence, seen) or premise_issue(value, question, evidence)
+    # premise_issue is advisory only: lexical overlap cannot see character names, so it
+    # rejected correct answers (e.g. 'Where does Cypher meet Agent Smith?').
+    return grounding_issue(value, evidence, seen)
