@@ -26,8 +26,8 @@ def call(name="get_video_scenes", arguments=None):
     return {"type": "function_call", "name": name, "call_id": "call_1", "arguments": json.dumps(arguments or {"offset": 0, "limit": 10})}
 
 
-def answer(kind="scenes", ids=None, text="Room matches."):
-    return {"type": "message", "content": [{"type": "output_text", "text": json.dumps({"kind": kind, "text": text, "scene_ids": ids or []})}]}
+def answer(kind="scenes", ids=None, text="Room matches.", found=True):
+    return {"type": "message", "content": [{"type": "output_text", "text": json.dumps({"kind": kind, "text": text, "scene_ids": ids or [], "found": found})}]}
 
 
 class AgentSearchTests(unittest.TestCase):
@@ -51,7 +51,7 @@ class AgentSearchTests(unittest.TestCase):
 
     def test_search_paginates_and_context_stays_in_selected_video(self):
         evidence = VideoEvidence(self.folder)
-        first = evidence.call("search_video_segments", {"query": "kitchen room", "offset": 0, "limit": 1})
+        first = evidence.call("search_video_segments", {"query": "kitchen", "offset": 0, "limit": 1})
         self.assertEqual((first["total"], first["next_offset"]), (2, 1))
         self.assertEqual(first["scenes"][0]["scene_id"], "scene_0001")
         self.assertEqual(evidence.call("get_segment_context", {"scene_id": "scene_0003", "neighbors": 1})["scenes"][0]["scene_id"], "scene_0002")
@@ -102,8 +102,11 @@ class AgentSearchTests(unittest.TestCase):
                 spoken = evidence.call(name, arguments | {"include_dialogue": True})["scenes"][0]
                 self.assertEqual(spoken["dialogue"], [{"start_time": 1, "end_time": 2, "text": "speechonly"}])
                 self.assertEqual(set(spoken), allowed | {"dialogue"})
-        for word in ["identitysecret", "facesecret", "appearanceonly", "limitationonly", "signonly", "summaryonly", "speechonly"]:
+        for word in ["identitysecret", "facesecret", "appearanceonly", "limitationonly", "signonly", "summaryonly"]:
             self.assertEqual(evidence.call("search_video_segments", {"query": word, "offset": 0, "limit": 10})["total"], 0)
+        speech_hits = evidence.call("search_video_segments", {"query": "speechonly", "offset": 0, "limit": 10})
+        self.assertEqual(speech_hits["total"], 1)
+        self.assertIn("dialogue", speech_hits["scenes"][0])
         self.assertEqual(evidence.call("search_video_segments", {"query": "speechonly", "offset": 0, "limit": 10, "include_dialogue": True})["total"], 1)
         for word in ["teapot", "person", "pouring", "stirring"]:
             self.assertEqual(evidence.call("search_video_segments", {"query": word, "offset": 0, "limit": 10})["total"], 1)
@@ -121,7 +124,7 @@ class AgentSearchTests(unittest.TestCase):
         self.assertNotIn("characters", scene)
         self.assertNotIn("dialogue", scene)
         for tool in sent["tools"]:
-            if tool["name"] != "list_videos":
+            if "include_dialogue" in tool["parameters"]["properties"]:
                 self.assertEqual(tool["parameters"]["properties"]["include_dialogue"]["type"], "boolean")
                 self.assertIn("include_dialogue", tool["parameters"]["required"])
 
@@ -146,9 +149,73 @@ class AgentSearchTests(unittest.TestCase):
     def test_rejects_unknown_and_unretrieved_citations(self):
         for ids, text in [(["invented"], "Unknown"), ([], "See scene_9999"), (["scene_0003"], "Not inspected")]:
             client = Mock()
-            client.responses.create.side_effect = [response([call(arguments={"offset": 0, "limit": 1})]), response([answer(ids=ids, text=text)])]
+            client.responses.create.side_effect = [
+                response([call(arguments={"offset": 0, "limit": 1})]),
+                response([answer(ids=ids, text=text)]),
+                response([answer(ids=ids, text=text)]),
+            ]
             with self.assertRaisesRegex(ValueError, "unavailable evidence"):
                 search(self.folder, "question", "scene_0001", 0, client=client)
+
+    def test_grounding_retry_recovers_before_failing(self):
+        client = Mock()
+        client.responses.create.side_effect = [
+            response([call(arguments={"offset": 0, "limit": 1})]),
+            response([answer(ids=["scene_9999"], text="See scene_9999")]),
+            response([answer(ids=["scene_0001"], text="Kitchen scene_0001")]),
+        ]
+        result = search(self.folder, "this room", "scene_0001", 0, client=client)
+        self.assertEqual(result["scene_ids"], ["scene_0001"])
+        self.assertEqual(client.responses.create.call_count, 3)
+
+    def test_not_found_answers_skip_scene_citations(self):
+        client = Mock()
+        client.responses.create.side_effect = [
+            response([call(arguments={"offset": 0, "limit": 3})]),
+            response([answer("answer", ids=[], text="No saved evidence shows Neo driving a car.", found=False)]),
+        ]
+        result = search(self.folder, "When does Neo drive a car?", None, 0, client=client)
+        self.assertFalse(result["found"])
+        self.assertEqual(result["scene_ids"], [])
+
+    def test_search_dialogue_finds_transcript_only_matches(self):
+        path = self.folder / "analysis/scenes_analysis.json"
+        frames = json.loads(path.read_text())["frames"]
+        frames[0]["source"]["dialogue_context"] = [{"start_time": 1, "end_time": 2, "text": "There is no spoon"}]
+        frames[0]["analysis"]["visual_summary"] = "Empty tabletop"
+        path.write_text(json.dumps({"frames": frames}))
+        evidence = VideoEvidence(self.folder)
+        self.assertEqual(evidence.call("search_dialogue", {"query": "no spoon", "offset": 0, "limit": 1})["total"], 1)
+        visual = evidence.call("search_video_segments", {"query": "spoon", "offset": 0, "limit": 10})
+        self.assertEqual(visual["total"], 1)
+        self.assertIn("dialogue", visual["scenes"][0])
+
+    def test_weak_visual_match_merges_dialogue_for_partial_query(self):
+        path = self.folder / "analysis/scenes_analysis.json"
+        frames = json.loads(path.read_text())["frames"]
+        frames[0]["analysis"].update({"visual_summary": "A bright red door", "setting": "Hallway", "objects": ["door"], "subjects": [], "visible_actions": []})
+        frames[0]["source"]["dialogue_context"] = []
+        frames[1]["analysis"].update({"visual_summary": "A plain office", "setting": "Office", "objects": [], "subjects": [], "visible_actions": []})
+        frames[1]["source"]["dialogue_context"] = [{"start_time": 20, "end_time": 22, "text": "You take the red pill or the blue pill"}]
+        frames[1]["source"]["scene_id"] = "scene_0002"
+        path.write_text(json.dumps({"frames": frames}))
+        evidence = VideoEvidence(self.folder)
+        result = evidence.call("search_video_segments", {"query": "red pill", "offset": 0, "limit": 10})
+        ids = [scene["scene_id"] for scene in result["scenes"]]
+        self.assertIn("scene_0002", ids)
+        self.assertIn("dialogue", result["scenes"][ids.index("scene_0002")])
+
+    def test_time_window_filters_search_and_browse(self):
+        raw = [{"scene_id": f"scene_{i:04d}", "start_time": i * 100, "end_time": i * 100 + 10} for i in range(3)]
+        frames = [{"status": "completed", "source": {"scene_id": s["scene_id"]},
+                   "analysis": {"visual_summary": f"Beat {i}", "setting": "Room", "characters": []}} for i, s in enumerate(raw)]
+        (self.folder / "scenes.json").write_text(json.dumps({"scenes": raw}))
+        (self.folder / "analysis/scenes_analysis.json").write_text(json.dumps({"frames": frames}))
+        evidence = VideoEvidence(self.folder)
+        windowed = evidence.call("search_video_segments", {"query": "beat", "offset": 0, "limit": 10, "time_min_seconds": 100, "time_max_seconds": 199})
+        self.assertEqual([scene["scene_id"] for scene in windowed["scenes"]], ["scene_0001"])
+        browse = evidence.call("get_video_scenes", {"offset": 0, "limit": 10, "time_min_seconds": 0, "time_max_seconds": 99})
+        self.assertEqual([scene["scene_id"] for scene in browse["scenes"]], ["scene_0000"])
 
     def test_evidence_budgets_can_be_adjusted_independently(self):
         client = Mock()
@@ -369,7 +436,7 @@ class AgentSearchTests(unittest.TestCase):
             self.assertEqual((code, body["result"]["protocolVersion"]), (200, "2025-06-18"))
             self.assertEqual(post("mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"})[0], 202)
             code, body = post("mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-            self.assertEqual(len(body["result"]["tools"]), 4)
+            self.assertEqual(len(body["result"]["tools"]), 5)
             with patch("postprocess.agent_search.search") as provider:
                 self.assertEqual(post("search", {"question": " "})[0], 400)
                 self.assertEqual(post("search", {"question": "test", "playback_time": float("nan")})[0], 400)

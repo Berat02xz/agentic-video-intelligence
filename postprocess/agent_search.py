@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from threading import BoundedSemaphore
 
+from .answer_validation import parse_answer_payload, validation_failure
 from .retrieval import VideoEvidence
 from .search_history import SearchMetrics
 
@@ -34,9 +35,12 @@ Resolve 'this room', 'they', 'here' using current_scene_id; ask a concise clarif
 if the reference is unclear. Playback time is source time, not filtered timeline time.
 For 'when does it end', distinguish the video duration from an event's ending.
 Use list_videos for exact duration. Browse ending scenes when an event is meant.
-For requests to find/show scenes return kind=scenes, and the matching scene_ids.
-For questions return kind=answer with concise plain text and exact scene_ID references
+For requests to find/show scenes return kind=scenes, found, and the matching scene_ids.
+For questions return kind=answer with concise plain text, found, and exact scene_ID references
 inline, e.g. scene_0001. Do not use Markdown links, HTML, or invented citations.
+Set found=false with empty scene_ids when saved evidence does not support the event asked
+about, when matches only loosely resemble the premise, or when a false premise is embedded
+in the question. Say clearly that nothing was found; do not hedge or answer as if it happened.
 Search uses OR keywords, not vector search. Frame descriptions are literal and do not
 contain film jargon or character names. Translate cinematic or plot queries into
 observable visuals, postures, clothing, objects, settings or actions (for example,
@@ -49,21 +53,27 @@ Return up to 10 best matching scenes, even when the user says 'all'. Do not atte
 exhaustive enumeration. Start with one ranked page of 10; retrieve another page or
 context only when needed to answer accurately. Stop and answer as soon as you have the
 exact matching scenes. Say 'top matches', never claim completeness.
+For quotes, lines, or what was said, call search_dialogue or use include_dialogue=true
+on context reads. search_video_segments also searches transcript text when visual matches
+are weak. For questions about right before/after an event or a named time window, first
+find the anchor with search_video_segments or search_dialogue, then read neighboring
+scenes with get_segment_context instead of another global search. Convert mm:ss windows
+to seconds and pass time_min_seconds and time_max_seconds on search and browse tools.
 Inspect details when summaries are insufficient. Distinguish missing visual analysis
 from absence of an event. Only cite or select scene IDs actually retrieved by tools.
 Use only scene IDs/times, evidence availability, visual_summary, setting, objects,
-subjects, visible_actions and character_actions. Set include_dialogue=false by default;
-set it true only when original speech matters to the question (quotes, what was said,
-or dialogue-dependent events). Dialogue includes original text and timestamps.
-Limitations, visible text, character/face IDs, descriptions, emotions and dialogue
-summaries are unavailable. Do not request or infer those fields.
+subjects, visible_actions and character_actions. Dialogue includes original text and
+timestamps when returned. Limitations, visible text, character/face IDs, descriptions,
+emotions and dialogue summaries are unavailable. Do not request or infer those fields.
 Return no matches rather than guessing. An answer may cite IDs in both text and scene_ids.
 """
 FORMAT = {"type": "json_schema", "name": "scene_search", "strict": True, "schema": {
     "type": "object", "additionalProperties": False,
     "properties": {"kind": {"type": "string", "enum": ["scenes", "answer"]},
-                   "text": {"type": "string"}, "scene_ids": {"type": "array", "maxItems": 10, "items": {"type": "string"}}},
-    "required": ["kind", "text", "scene_ids"]}}
+                   "text": {"type": "string"},
+                   "scene_ids": {"type": "array", "maxItems": 10, "items": {"type": "string"}},
+                   "found": {"type": "boolean", "description": "False when evidence does not support the premise or no reliable match exists."}},
+    "required": ["kind", "text", "scene_ids", "found"]}}
 
 
 def search(folder: Path, question: str, current_scene_id: str | None, playback_time: float, *, client=None, on_event=None, metrics=None):
@@ -98,6 +108,10 @@ def search(folder: Path, question: str, current_scene_id: str | None, playback_t
                "playback_time": playback_time, "video": evidence.overview()}, ensure_ascii=False)}]
     trace, seen = [], set()
     usage = {"input_tokens": 0, "output_tokens": 0, "requests": 0}
+    validation_retries = 0
+    tool_labels = {"list_videos": "Reading video details", "search_video_segments": "Searching scenes",
+                   "search_dialogue": "Searching dialogue", "get_video_scenes": "Browsing scene summaries",
+                   "get_segment_context": "Reading scene context"}
     try:
         for turn in range(MAX_ROUNDS):
             if time.monotonic() - started > 100 or usage["output_tokens"] > 12000:
@@ -131,9 +145,7 @@ def search(folder: Path, question: str, current_scene_id: str | None, playback_t
                         arguments = json.loads(call["arguments"])
                     except (ValueError, TypeError):
                         arguments = None
-                    labels = {"list_videos": "Reading video details", "search_video_segments": "Searching scenes",
-                              "get_video_scenes": "Browsing scene summaries", "get_segment_context": "Reading scene context"}
-                    activity("tool", labels.get(call["name"], "Using evidence tool"), tool=call["name"],
+                    activity("tool", tool_labels.get(call["name"], "Using evidence tool"), tool=call["name"],
                              call_id=call["call_id"], arguments=arguments, round=turn + 1)
                     tool_started = time.monotonic()
                     step = {"tool": call["name"], "round": turn + 1, "seconds": 0, "scenes_read": 0, "characters": 0, "status": "failed"}
@@ -166,20 +178,26 @@ def search(folder: Path, question: str, current_scene_id: str | None, playback_t
             activity("validating", "Checking scene references")
             text = "".join(c["text"] for m in output if m.get("type") == "message" for c in m.get("content", []) if c.get("type") == "output_text")
             try:
-                value = json.loads(text)
-                valid = (set(value) == {"kind", "text", "scene_ids"} and value["kind"] in {"scenes", "answer"}
-                         and isinstance(value["text"], str) and isinstance(value["scene_ids"], list)
-                         and all(isinstance(s, str) and s in evidence.by_id and s in seen for s in value["scene_ids"]))
-                refs = set(re.findall(r"\bscene_[A-Za-z0-9_-]+\b", value.get("text", "")))
-                if not valid or not refs.issubset(seen):
-                    raise ValueError()
-            except (ValueError, TypeError, KeyError):
+                value = parse_answer_payload(text)
+            except (ValueError, TypeError, json.JSONDecodeError):
+                reason = "The answer was not valid strict JSON."
+            else:
+                reason = validation_failure(value, question, evidence, seen)
+            if reason:
+                if validation_retries < 1:
+                    validation_retries += 1
+                    inputs.append({"role": "user", "content": json.dumps({
+                        "validation_error": reason,
+                        "instruction": "Revise your final JSON. Cite only retrieved scene IDs, or set found=false with no scene citations.",
+                    }, ensure_ascii=False)})
+                    activity("waiting", "Revising answer after validation", round=turn + 1)
+                    continue
                 raise ValueError("The answer referenced unavailable evidence. Try rephrasing the question.") from None
             order = {s["scene_id"]: i for i, s in enumerate(evidence.scenes)}
             value["scene_ids"] = sorted(list(dict.fromkeys(value["scene_ids"]))[:10], key=order.__getitem__)
             return value | {"diagnostics": {"model": model, "reasoning": "none", "transport": "local MCP bridge",
                                             "usage": usage, "tools": trace, "seconds": round(time.monotonic() - started, 2),
-                                            "request_id": metrics.request_id}}
+                                            "request_id": metrics.request_id, "validation_retries": validation_retries}}
         raise ValueError("Search reached its step limit. Try a narrower question.")
     finally:
         if owned:
