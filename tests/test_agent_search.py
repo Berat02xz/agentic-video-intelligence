@@ -146,16 +146,44 @@ class AgentSearchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             VideoEvidence(self.folder).call("get_video_scenes", {"offset": 0, "limit": 11})
 
-    def test_rejects_unknown_and_unretrieved_citations(self):
-        for ids, text in [(["invented"], "Unknown"), ([], "See scene_9999"), (["scene_0003"], "Not inspected")]:
-            client = Mock()
-            client.responses.create.side_effect = [
-                response([call(arguments={"offset": 0, "limit": 1})]),
-                response([answer(ids=ids, text=text)]),
-                response([answer(ids=ids, text=text)]),
-            ]
-            with self.assertRaisesRegex(ValueError, "unavailable evidence"):
-                search(self.folder, "question", "scene_0001", 0, client=client)
+    def test_rejects_invalid_json_after_validation_retry(self):
+        client = Mock()
+        client.responses.create.side_effect = [
+            response([call(arguments={"offset": 0, "limit": 1})]),
+            response([{"type": "message", "content": [{"type": "output_text", "text": "not-json"}]}]),
+            response([{"type": "message", "content": [{"type": "output_text", "text": "still bad"}]}]),
+        ]
+        with self.assertRaisesRegex(ValueError, "unavailable evidence"):
+            search(self.folder, "question", "scene_0001", 0, client=client)
+
+    def test_strips_unseen_scene_ids_after_failed_validation_retry(self):
+        client = Mock()
+        bad = answer(ids=["scene_0001", "scene_9999"], text="Kitchen scene_0001 and scene_9999")
+        client.responses.create.side_effect = [
+            response([call(arguments={"offset": 0, "limit": 1})]),
+            response([bad]),
+            response([bad]),
+        ]
+        result = search(self.folder, "kitchen", "scene_0001", 0, client=client)
+        self.assertEqual(result["scene_ids"], ["scene_0001"])
+
+    def test_final_two_rounds_use_tool_choice_none(self):
+        choices = []
+
+        def provider(*_, **kwargs):
+            choices.append(kwargs.get("tool_choice"))
+            if len(choices) < 8:
+                return response([call()])
+            return response([answer(ids=["scene_0001"], text="scene_0001")])
+
+        client = Mock()
+        client.responses.create.side_effect = provider
+        search(self.folder, "kitchen", None, 0, client=client)
+        self.assertEqual(choices[0], "required")
+        self.assertEqual(choices[5], "auto")
+        self.assertEqual(choices[6], "none")
+        self.assertEqual(choices[7], "none")
+        self.assertEqual(len(choices), 8)
 
     def test_grounding_retry_recovers_before_failing(self):
         client = Mock()
