@@ -21,7 +21,7 @@ Built as a diploma thesis at FINKI, UKIM Skopje. **[Read the full paper (PDF)](.
 
 Evaluated on a 136-minute film (*The Matrix*, 2,427 scenes) across 100 pre-written questions: **62% strict accuracy** (**70.5%** counting partial answers as half), **$0.00125 per query**, **5.54 s median latency**, and **€0.023** total billed for one-time visual analysis.
 
-![Cost and latency benchmark comparison](./assets/benchmark.png)
+![Cost and latency benchmark comparison](./assets/benchmark.jpg)
 
 Full methodology, accuracy breakdowns, and error analysis are in **[Agentic Intelligence Video.pdf](./Agentic%20Intelligence%20Video.pdf)**.
 
