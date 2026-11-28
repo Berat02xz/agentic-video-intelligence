@@ -11,3 +11,5 @@ Videos/
 node_modules/
 postprocess/ui/dist/
 *.tsbuildinfo
+Stageshow/
+skills-lock.json
