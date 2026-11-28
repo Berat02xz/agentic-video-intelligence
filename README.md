@@ -21,8 +21,6 @@ Evaluated on a 136-minute film (*The Matrix*, 2,427 scenes) across 100 pre-writt
 
 ![Cost and latency benchmark comparison](./assets/benchmark.jpg)
 
-Full methodology, accuracy breakdowns, and error analysis are in **[Agentic Intelligence Video.pdf](./Agentic%20Intelligence%20Video.pdf)**.
-
 ## How It Works
 
 Instead of feeding hours of raw video frames into a multimodal model on every question, the system splits work into **two decoupled phases**: a one-time **Ingestion** pipeline that builds a local JSON evidence store, and an interactive **Agentic Retrieval** loop that searches only those structured notes through read-only MCP tools.
