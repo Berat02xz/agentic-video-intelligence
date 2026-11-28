@@ -122,3 +122,7 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Set `OPENAI_API_KEY` in `.e
 - `tests/` — Python test suite
 - `assets/` — README demos and benchmark chart
 - `Agentic Intelligence Video.pdf` — diploma thesis paper
+
+## License
+
+This project's source code is licensed under the [MIT License](./LICENSE). Third-party dependencies and downloaded model weights (such as InsightFace `buffalo_m` and `faster-whisper`) remain subject to their respective licenses.
