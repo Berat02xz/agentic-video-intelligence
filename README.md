@@ -1,8 +1,6 @@
-<p align="center">
-  <img src="./assets/finki-logo.png" alt="Ss. Cyril and Methodius University in Skopje — Faculty of Computer Science and Engineering" height="68" />
-</p>
+![fcse_logo](https://github.com/BeratAhmetaj/Museudonia/blob/main/Gif%20Animations/Logo_FINKI_UKIM_EN/Logo_FINKI_UKIM_EN_00000.png)
 
-# Video Context Understanding
+# Agentic Video Intelligence
 
 An AI platform for long-video understanding and timestamped question answering. It analyzes a video once into structured scene evidence and answers natural-language questions through read-only MCP tools—without embeddings or a vector database.
 
