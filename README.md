@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./assets/finki-logo.png" alt="Ss. Cyril and Methodius University in Skopje — Faculty of Computer Science and Engineering" height="68" />
+</p>
+
 # Video Context Understanding
 
 An AI platform for long-video understanding and timestamped question answering. It analyzes a video once into structured scene evidence and answers natural-language questions through read-only MCP tools—without embeddings or a vector database.
