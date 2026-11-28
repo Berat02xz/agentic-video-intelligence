@@ -13,3 +13,4 @@ postprocess/ui/dist/
 *.tsbuildinfo
 Stageshow/
 skills-lock.json
+.agents/
