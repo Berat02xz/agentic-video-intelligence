@@ -4,8 +4,6 @@
 
 An AI platform for long-video understanding and timestamped question answering. It analyzes a video once into structured scene evidence and answers natural-language questions through read-only MCP tools—without embeddings or a vector database.
 
-Built as a diploma thesis at FINKI, UKIM Skopje. **[Read the full paper (PDF)](./Agentic%20Intelligence%20Video.pdf)**
-
 ![Walkthrough demo](./assets/walkthrough.webp)
 
 ## Features
