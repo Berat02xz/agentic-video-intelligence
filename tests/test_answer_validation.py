@@ -22,7 +22,7 @@ class AnswerValidationTests(unittest.TestCase):
                 "dialogue": [{"start_time": 0, "end_time": 1, "text": "I'll show you something else"}],
             },
         ])
-        answer = {"kind": "answer", "text": "Kitchen at scene_0001", "scene_ids": ["scene_0001"], "found": True}
+        answer = {"kind": "answer", "text": "Kitchen at scene_0001", "scene_ids": ["scene_0001"], "found": True, "premise_supported": True}
         self.assertIsNone(premise_issue(answer, "Show me the kitchen", evidence))
 
     def test_trap_neo_drives_car_flags_unrelated_scene(self):
@@ -38,13 +38,17 @@ class AnswerValidationTests(unittest.TestCase):
                 "dialogue": [{"start_time": 0, "end_time": 2, "text": "he can drive the car"}],
             },
         ])
-        weak = {"kind": "answer", "text": "Driving at scene_0001", "scene_ids": ["scene_0001"], "found": True}
+        weak = {"kind": "answer", "text": "Driving at scene_0001", "scene_ids": ["scene_0001"], "found": True, "premise_supported": True}
         self.assertIsNotNone(premise_issue(weak, "When does Neo drive a car?", evidence))
 
     def test_not_found_allows_empty_citations(self):
         evidence = self.Evidence([])
-        payload = {"kind": "answer", "text": "No evidence of driving.", "scene_ids": [], "found": False}
+        payload = {"kind": "answer", "text": "No evidence of driving.", "scene_ids": [], "found": False, "premise_supported": False}
         self.assertIsNone(validation_failure(payload, "When does Neo drive a car?", evidence, set()))
+
+    def test_mismatched_found_and_premise_supported_fails(self):
+        payload = {"kind": "answer", "text": "Maybe.", "scene_ids": [], "found": False, "premise_supported": True}
+        self.assertIn("premise_supported", validation_failure(payload, "question", self.Evidence([]), set()) or "")
 
     def test_validation_ignores_premise_for_character_names(self):
         evidence = self.Evidence([
@@ -66,7 +70,7 @@ class AnswerValidationTests(unittest.TestCase):
                 "dialogue": [],
             },
         ])
-        answer = {"kind": "answer", "text": "Restaurant deal scene_0100", "scene_ids": ["scene_0100"], "found": True}
+        answer = {"kind": "answer", "text": "Restaurant deal scene_0100", "scene_ids": ["scene_0100"], "found": True, "premise_supported": True}
         self.assertIsNotNone(premise_issue(answer, "Where does Cypher meet Agent Smith?", evidence))
         self.assertIsNone(validation_failure(answer, "Where does Cypher meet Agent Smith?", evidence, {"scene_0100"}))
 
