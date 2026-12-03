@@ -95,7 +95,7 @@ class AgentSearchTests(unittest.TestCase):
         path.write_text(json.dumps({"frames": frames}))
         evidence = VideoEvidence(self.folder)
         allowed = {"scene_id", "start_time", "end_time", "has_visual_evidence", "has_dialogue_evidence",
-                   "visual_summary", "setting", "objects", "subjects", "visible_actions", "character_actions"}
+                   "visual_summary", "setting", "objects", "subjects", "visible_actions", "visible_text", "character_actions"}
         for name, arguments in [
             ("get_video_scenes", {"offset": 0, "limit": 1}),
             ("search_video_segments", {"query": "teapot", "offset": 0, "limit": 1}),
@@ -109,8 +109,10 @@ class AgentSearchTests(unittest.TestCase):
                 spoken = evidence.call(name, arguments | {"include_dialogue": True})["scenes"][0]
                 self.assertEqual(spoken["dialogue"], [{"start_time": 1, "end_time": 2, "text": "speechonly"}])
                 self.assertEqual(set(spoken), allowed | {"dialogue"})
-        for word in ["identitysecret", "facesecret", "appearanceonly", "limitationonly", "signonly", "summaryonly"]:
+                self.assertEqual(scene["visible_text"], ["signonly"])
+        for word in ["identitysecret", "facesecret", "appearanceonly", "limitationonly", "summaryonly"]:
             self.assertEqual(evidence.call("search_video_segments", {"query": word, "offset": 0, "limit": 10})["total"], 0)
+        self.assertEqual(evidence.call("search_video_segments", {"query": "signonly", "offset": 0, "limit": 10})["total"], 1)
         speech_hits = evidence.call("search_video_segments", {"query": "speechonly", "offset": 0, "limit": 10})
         self.assertEqual(speech_hits["total"], 1)
         self.assertIn("dialogue", speech_hits["scenes"][0])
@@ -208,10 +210,33 @@ class AgentSearchTests(unittest.TestCase):
         client.responses.create.side_effect = [
             response([call(arguments={"offset": 0, "limit": 3})]),
             response([answer("answer", ids=[], text="No saved evidence shows Neo driving a car.", found=False, premise_supported=False)]),
+            response([call(arguments={"query": "car driving", "offset": 0, "limit": 10, "include_dialogue": True})]),
+            response([answer("answer", ids=[], text="No saved evidence shows Neo driving a car.", found=False, premise_supported=False)]),
         ]
         result = search(self.folder, "When does Neo drive a car?", None, 0, client=client)
         self.assertFalse(result["found"])
         self.assertEqual(result["scene_ids"], [])
+        self.assertEqual(client.responses.create.call_count, 4)
+
+    def test_refusal_nudge_requests_broader_pass_before_accepting_not_found(self):
+        client = Mock()
+        client.responses.create.side_effect = [
+            response([call(arguments={"offset": 0, "limit": 3})]),
+            response([answer("answer", ids=[], text="Nothing found.", found=False, premise_supported=False)]),
+            response([call(arguments={"query": "spoon", "offset": 0, "limit": 10, "include_dialogue": True})]),
+            response([answer(ids=["scene_0001"], text="Kitchen scene_0001")]),
+        ]
+        events = []
+        result = search(self.folder, "Where is the spoon?", None, 0, client=client, on_event=events.append)
+        self.assertTrue(result["found"])
+        self.assertIn("Second pass before refusing", [e["label"] for e in events])
+        nudge_payloads = [
+            json.loads(item["content"])
+            for call in client.responses.create.call_args_list
+            for item in call.kwargs["input"]
+            if item.get("role") == "user" and isinstance(item.get("content"), str) and item["content"].startswith("{")
+        ]
+        self.assertTrue(any("broader retrieval pass" in p.get("check", "") for p in nudge_payloads))
 
     def test_search_dialogue_finds_transcript_only_matches(self):
         path = self.folder / "analysis/scenes_analysis.json"

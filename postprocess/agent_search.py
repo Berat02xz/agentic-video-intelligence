@@ -42,15 +42,20 @@ inline, e.g. scene_0001. Do not use Markdown links, HTML, or invented citations.
 Default to found=true and premise_supported=true only when retrieved scenes or dialogue
 directly support the answer. Character names never appear in frame evidence, so a missing
 name alone is not a reason for found=false; match setting, action, objects or dialogue.
-Trap questions about events that never happen (e.g. someone driving when no scene shows
-driving) require found=false, premise_supported=false, empty scene_ids, and text stating
-nothing was found or there is no evidence—never guess or cite loosely related scenes.
-Set found=false when the asked event, line or object is absent after searching, or the
-premise is contradicted (e.g. a different pill is taken).
+Questions about events, people or objects that never occur in the video (traps) require
+found=false, premise_supported=false, empty scene_ids, and text saying nothing was found.
+But never refuse after a single failed search: a miss usually means the wording did not match.
+Before answering found=false, run a second, broader retrieval pass: different synonyms,
+include_dialogue=true, and no time window. Refuse only when both passes show no scene that
+directly supports the premise; do not cite loosely related scenes. Also set found=false when
+the premise is contradicted (e.g. a different pill is taken).
 Temporal questions (before, after, right before, then, next, earlier, later, first, last):
 locate the anchor with search_video_segments or search_dialogue, then read neighboring
 scenes in timeline order via get_segment_context (direction before/after/both as needed,
 neighbors up to 6) and answer from that ordered sequence—not another global search.
+For 'right after X' / 'right before X' answer with the events in the neighbouring scenes, not the
+anchor scene itself. For 'which comes first' find both events and compare their times. For a
+named time window, restrict tools to it and summarise what the scenes in that window show.
 Search uses OR keywords, not vector search. Frame descriptions are literal and do not
 contain film jargon or character names. Translate cinematic or plot queries into
 observable visuals, postures, clothing, objects, settings or actions (for example,
@@ -70,10 +75,13 @@ to seconds and pass time_min_seconds and time_max_seconds on search and browse t
 Inspect details when summaries are insufficient. Distinguish missing visual analysis
 from absence of an event. Only cite or select scene IDs actually retrieved by tools.
 Use only scene IDs/times, evidence availability, visual_summary, setting, objects,
-subjects, visible_actions and character_actions. Dialogue includes original text and
-timestamps when returned. Limitations, visible text, character/face IDs, descriptions,
-emotions and dialogue summaries are unavailable. Do not request or infer those fields.
-Return no matches rather than guessing. An answer may cite IDs in both text and scene_ids.
+subjects, visible_actions, visible_text and character_actions. Dialogue includes original text and
+timestamps when returned. Visible text (signs, screen messages, captions) is searchable; search for the literal words.
+Limitations, character/face IDs, emotions and dialogue summaries are unavailable. Do not request or infer those fields.
+Before finalising a where/when answer, check the neighbouring scenes (get_segment_context)
+of your best hit and cite the scene where the described event itself occurs, not an earlier or
+later scene of the same sequence. For who/what-is-said questions use dialogue evidence to
+identify the speaker or line. Return no matches rather than guessing. An answer may cite IDs in both text and scene_ids.
 """
 FORMAT = {"type": "json_schema", "name": "scene_search", "strict": True, "schema": {
     "type": "object", "additionalProperties": False,
@@ -124,6 +132,7 @@ def search(folder: Path, question: str, current_scene_id: str | None, playback_t
     trace, seen = [], set()
     usage = {"input_tokens": 0, "output_tokens": 0, "requests": 0}
     validation_retries = 0
+    refusal_retries = 0
     tool_labels = {"list_videos": "Reading video details", "search_video_segments": "Searching scenes",
                    "search_dialogue": "Searching dialogue", "get_video_scenes": "Browsing scene summaries",
                    "get_segment_context": "Reading scene context"}
@@ -199,6 +208,15 @@ def search(folder: Path, question: str, current_scene_id: str | None, playback_t
                 reason = "The answer was not valid strict JSON."
             else:
                 reason = validation_failure(value, question, evidence, seen)
+            if (not reason and isinstance(value, dict) and value.get("found") is False and refusal_retries < 1
+                    and turn < MAX_ROUNDS - 3):
+                refusal_retries += 1
+                inputs.append({"role": "user", "content": json.dumps({
+                    "check": "You answered found=false. Before refusing, run one broader retrieval pass: different synonyms, include_dialogue=true, no time window, and read the neighbours of the closest hit.",
+                    "instruction": "If that second pass finds a scene that directly supports the question, answer with it; otherwise repeat your found=false JSON.",
+                }, ensure_ascii=False)})
+                activity("waiting", "Second pass before refusing", round=turn + 1)
+                continue
             if reason:
                 if validation_retries < 1:
                     validation_retries += 1

@@ -37,7 +37,7 @@ def searchable_parts(analysis, dialogue, include_dialogue: bool) -> list[str]:
         setting = analysis.get("setting")
         if isinstance(setting, str) and setting:
             parts.append(setting)
-        for key in ("objects", "subjects", "visible_actions", "character_actions"):
+        for key in ("objects", "subjects", "visible_actions", "character_actions", "visible_text"):
             for item in analysis.get(key) or []:
                 if isinstance(item, str) and item:
                     parts.append(item)
@@ -181,6 +181,7 @@ def visual_evidence(analysis):
         "objects": strings(analysis.get("objects")),
         "subjects": strings(analysis.get("subjects")),
         "visible_actions": strings(analysis.get("visible_actions")),
+        "visible_text": strings(analysis.get("visible_text")),
         "character_actions": [action for character in analysis.get("characters", []) if isinstance(character, dict)
                               for action in strings(character.get("actions"))],
     }
