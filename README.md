@@ -8,7 +8,7 @@ An AI platform for long-video understanding and timestamped question answering. 
 
 ## Features
 
-- **Local preprocessing** — scene cut detection (`PySceneDetect`), speech transcription (`faster-whisper` INT8 + Silero VAD), and anonymous face clustering (`InsightFace`).
+- **Local preprocessing** — scene cut detection (`PySceneDetect`), speech transcription (`faster-whisper` with GPU float16 or CPU INT8 + Silero VAD), and anonymous face clustering (`InsightFace` on CUDA or CPU).
 - **One-time visual analysis** — sends one frame per scene to `gpt-6-luna` for structured JSON notes (Standard, Flex `50% off`, or Batch).
 - **Grounded MCP agent** — answers questions using 5 read-only Model Context Protocol tools (`list_videos`, `search_video_segments`, `search_dialogue`, `get_video_scenes`, `get_segment_context`). Citations not returned by a tool call are rejected automatically.
 - **Interactive web player** — live Dynamic Context Island, stage-aware processing bar, inline scene citation pills, and a timeline that filters to cited moments.
@@ -44,8 +44,8 @@ flowchart LR
 Every video is hashed (`SHA-256`) into an isolated folder (`data/<sha256>/`) with per-stage checkpoints, so interrupted runs resume cleanly without redoing completed work:
 
 1. **Scene detection & representative frames** — `PySceneDetect` splits the video at editorial cuts (`threshold=27.0`, `min_scene_len=0.6s`) and extracts one midpoint frame per scene.
-2. **Local speech transcription** — audio is extracted to 16 kHz mono WAV and transcribed locally with `faster-whisper` (`small`, INT8, beam 5) using Silero VAD (`0.35`) to filter out music and sound effects. Spoken lines are aligned to the scene holding the majority of their words.
-3. **Local anonymous face clustering** — `InsightFace` (`buffalo_m`: SCRFD + ArcFace) detects faces on scene frames and groups embeddings into anonymous IDs (`character_1`, `character_2`, …) with no external identity lookup.
+2. **Local speech transcription** — audio is extracted to 16 kHz mono WAV and transcribed locally with `faster-whisper` (`small`, GPU float16 or CPU int8, beam 5) using Silero VAD (`0.35`) to filter out music and sound effects. Spoken lines are aligned to the scene holding the majority of their words.
+3. **Local anonymous face clustering** — `InsightFace` (`buffalo_m`: SCRFD + ArcFace, CUDA or CPU) detects faces on scene frames and groups embeddings into anonymous IDs (`character_1`, `character_2`, …) with no external identity lookup.
 4. **One-time structured visual analysis** — the only paid API step. One resized frame (`768px` JPEG, quality 80) with labeled character boxes and nearby dialogue is sent once to `gpt-6-luna` (via **Standard**, **Flex `50% off`**, or **Batch**), returning strict JSON notes (`visual_summary`, `setting`, `subjects`, `objects`, `visible_actions`, `dialogue_summary`).
 
 ### Phase 2 — Interactive Retrieval (Bounded MCP Agent)
@@ -85,7 +85,7 @@ flowchart TD
     AG --> UI["Timestamped Answer + Filtered Timeline"]
 ```
 
-- **Phase 1 — Ingestion (Analyze Once):** Each video is hashed into `data/<sha256>/` with resumable checkpoints. Scene cuts (`PySceneDetect`), speech (`faster-whisper` INT8 + Silero VAD), and anonymous character clusters (`InsightFace`) all run locally. Only one resized frame (`768px` JPEG) per scene is sent once to `gpt-6-luna` (Standard, Flex `50% off`, or Batch) to generate structured JSON scene notes.
+- **Phase 1 — Ingestion (Analyze Once):** Each video is hashed into `data/<sha256>/` with resumable checkpoints. Scene cuts (`PySceneDetect`), speech (`faster-whisper` + Silero VAD), and anonymous character clusters (`InsightFace`, auto CUDA/CPU) all run locally. Only one resized frame (`768px` JPEG) per scene is sent once to `gpt-6-luna` (Standard, Flex `50% off`, or Batch) to generate structured JSON scene notes.
 - **Phase 2 — Interactive Retrieval (MCP Agent):** On each query, the agent never touches video frames again. It queries **5 read-only MCP tools** (`list_videos`, `search_video_segments`, `search_dialogue`, `get_video_scenes`, `get_segment_context` with `neighbors=0..6`) over an in-memory Snowball + IDF lexical index—no embeddings or vector database—also exposed at `POST /api/videos/<id>/mcp`.
 - **Grounding & Privacy:** Every response follows a strict JSON schema (`kind`, `text`, `scene_ids`, `found`). The server rejects any scene citation not returned by a tool call in that session (with 1 retry), caps execution at 8 rounds, and strips character identities, emotions, and on-screen text before evidence reaches the agent.
 
@@ -107,6 +107,37 @@ npm --prefix postprocess/ui run build
 ```
 
 Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Set `OPENAI_API_KEY` in `.env` for scene analysis and agentic search (browsing saved results works offline without a key).
+
+### GPU (CUDA) ingestion
+
+By default, local ingestion uses **`--device auto`** (or `INGESTION_DEVICE=auto`): transcription and face matching run on **CUDA when available**, otherwise on CPU with a single log line—no crash.
+
+| Stage | GPU stack | Notes |
+| --- | --- | --- |
+| **Transcription** | `faster-whisper` + CTranslate2 CUDA | **float16** on GPU, **int8** on CPU (Pascal / GTX 10-series friendly; no bf16 or flash-attn) |
+| **Faces** | `insightface` + **onnxruntime-gpu** | `CUDAExecutionProvider` first, then CPU |
+| **Scenes / audio** | PySceneDetect, FFmpeg, PyAV | CPU only |
+
+**Windows (e.g. GTX 1080 Ti, CUDA 12.x):** install GPU wheels *instead of* the default CPU ONNX build:
+
+```powershell
+# In the same venv as requirements.txt (Python 3.11 or 3.12)
+pip install torch --index-url https://download.pytorch.org/whl/cu124
+pip uninstall -y onnxruntime
+pip install onnxruntime-gpu==1.31.0
+# faster-whisper pulls CTranslate2; CUDA DLLs ship with the GPU PyTorch/CUDA stack you install.
+```
+
+Ensure NVIDIA drivers and [CUDA 12.x cuDNN](https://developer.nvidia.com/cudnn) match your PyTorch CUDA build (`cublas64_12.dll`, `cudnn64_9.dll` on Windows). If GPU init fails, preprocessing prints a clear error suggesting CPU override.
+
+**Force CPU** (no GPU detection):
+
+```powershell
+$env:INGESTION_DEVICE = "cpu"
+.\.venv\Scripts\python.exe -m preprocessing.process_video .\video.mp4 --device cpu
+```
+
+The web UI worker reads `INGESTION_DEVICE` when spawning preprocessing. Completed stages record `device` and `duration_seconds` in `data/<sha256>/manifest.json`.
 
 ### Tests
 

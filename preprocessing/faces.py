@@ -15,6 +15,11 @@ import cv2
 import numpy as np
 from filelock import FileLock
 
+from .device import (
+    insightface_ctx_id,
+    onnx_execution_providers,
+    resolve_ingestion_device,
+)
 from .storage import file_hash, load_json, save_json
 
 LOGGER = logging.getLogger(__name__)
@@ -109,25 +114,30 @@ def download_models(directory: Path = MODEL_DIR) -> dict[str, Path]:
 
 
 class FaceModels:
-    """SCRFD detection and ArcFace recognition, running locally on CPU."""
+    """SCRFD detection and ArcFace recognition on CUDA when available."""
 
-    def __init__(self, settings: FaceSettings):
+    def __init__(self, settings: FaceSettings, device: str = "auto"):
         # Import lazily so tests and --skip-faces never initialize inference runtimes.
         from insightface.model_zoo import get_model
         from insightface.utils import face_align
         import onnxruntime as ort
 
+        self.device_preference = device
+        self.device, _fallback = resolve_ingestion_device(device)
+        providers = onnx_execution_providers(self.device)
         paths = download_models()
         options = ort.SessionOptions()
         options.intra_op_num_threads = min(4, os.cpu_count() or 1)
         options.log_severity_level = 3
-        self.detector = get_model(str(paths["detector"]), providers=["CPUExecutionProvider"], sess_options=options)
-        self.recognizer = get_model(str(paths["recognizer"]), providers=["CPUExecutionProvider"], sess_options=options)
-        self.detector.prepare(ctx_id=-1, det_thresh=settings.detection_score,
+        self.detector = get_model(str(paths["detector"]), providers=providers, sess_options=options)
+        self.recognizer = get_model(str(paths["recognizer"]), providers=providers, sess_options=options)
+        ctx_id = insightface_ctx_id(self.device)
+        self.detector.prepare(ctx_id=ctx_id, det_thresh=settings.detection_score,
                               input_size=(settings.detection_edge, settings.detection_edge))
-        self.recognizer.prepare(ctx_id=-1)
+        self.recognizer.prepare(ctx_id=ctx_id)
         self.face_align = face_align
-        LOGGER.info("Face models ready: buffalo_m / SCRFD + ArcFace on CPU")
+        active = providers[0].replace("ExecutionProvider", "")
+        LOGGER.info("Face models ready: buffalo_m / SCRFD + ArcFace on %s (%s)", self.device, active)
 
     def detect(self, image: np.ndarray) -> list:
         """Return source-pixel boxes and five landmarks in a stable left-to-right order."""
@@ -284,7 +294,7 @@ def reconcile_faces(state: dict, settings: FaceSettings) -> int:
 
 
 def process_faces(scenes: list[dict], folder: Path, *, settings: FaceSettings | None = None,
-                  force: bool = False) -> dict:
+                  force: bool = False, device: str = "auto") -> dict:
     """Checkpoint after each frame, keeping IDs stable across interrupted runs."""
     settings = settings or FaceSettings()
     settings.validate()
@@ -355,7 +365,7 @@ def process_faces(scenes: list[dict], folder: Path, *, settings: FaceSettings | 
         models = None
         for index, entry in enumerate(plan[len(state["frames"]):], start=len(state["frames"]) + 1):
             if models is None:
-                models = FaceModels(settings)
+                models = FaceModels(settings, device=device)
             image = cv2.imdecode(np.fromfile(str(folder / entry["path"]), dtype=np.uint8), cv2.IMREAD_COLOR)
             if image is None:
                 raise ValueError(f"Cannot decode face input: {entry['path']}")

@@ -365,8 +365,14 @@ class ProcessingJobs:
                 command = [sys.executable, "-u", "-m", "process.analyze_frames", str(folder),
                            "--data-dir", str(self.data_dir), "--mode", "immediate", "--service-tier", tier]
             else:
-                command = [sys.executable, "-u", "-m", "preprocessing.process_video", str(source),
-                           "--output-dir", str(self.data_dir), "--stage", stage]
+                ingestion_device = os.environ.get("INGESTION_DEVICE", "auto").strip().lower()
+                if ingestion_device not in {"auto", "cuda", "cpu"}:
+                    ingestion_device = "auto"
+                command = [
+                    sys.executable, "-u", "-m", "preprocessing.process_video", str(source),
+                    "--output-dir", str(self.data_dir), "--stage", stage,
+                    "--device", ingestion_device,
+                ]
             code = self.runner(command, folder, progress)
             if code not in ({0, 2} if stage == "analysis" else {0}):
                 raise RuntimeError("The selected stage could not finish.")

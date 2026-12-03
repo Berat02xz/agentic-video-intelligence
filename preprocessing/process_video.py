@@ -3,6 +3,7 @@
 import argparse
 import logging
 import math
+import os
 import time
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -10,6 +11,13 @@ from pathlib import Path
 
 from filelock import FileLock, Timeout
 
+from .device import (
+    default_device_preference,
+    log_cuda_fallback_once,
+    resolve_ingestion_device,
+    validate_device_preference,
+    whisper_compute_type,
+)
 from .faces import FaceSettings, attach_faces, process_faces
 from .scenes import detect_scenes, extract_scene_frames
 from .storage import file_hash, load_json, register_video, save_json
@@ -27,7 +35,7 @@ PIPELINE_VERSION = 1
 def process_video(
     source: Path, output_root: Path = DEFAULT_OUTPUT, *,
     threshold: float = 27.0, min_scene_seconds: float = 0.6,
-    model_name: str = "small", device: str = "cpu", language: str | None = None,
+    model_name: str = "small", device: str | None = None, language: str | None = None,
     skip_transcription: bool = False, force: bool = False, vad_filter: bool = True,
     vad_threshold: float = DEFAULT_VAD_THRESHOLD,
     skip_faces: bool = False, face_settings: FaceSettings | None = None,
@@ -43,8 +51,11 @@ def process_video(
         raise ValueError("Scene threshold must be a positive finite number.")
     if not math.isfinite(min_scene_seconds) or min_scene_seconds <= 0:
         raise ValueError("Minimum scene duration must be a positive finite number.")
-    if device not in {"cpu", "cuda"}:
-        raise ValueError("Device must be 'cpu' or 'cuda'.")
+    device = default_device_preference() if device is None else device
+    validate_device_preference(device)
+    resolved_device, auto_fallback = resolve_ingestion_device(device)
+    if auto_fallback:
+        log_cuda_fallback_once(device)
     validate_vad_threshold(vad_threshold)
     if stage not in {"all", "scenes", "transcription", "faces"}:
         raise ValueError("Unknown preprocessing stage.")
@@ -79,7 +90,7 @@ def process_video(
             })
             save_json(manifest_path, manifest)
 
-            def run_stage(name: str, settings: dict, operation):
+            def run_stage(name: str, settings: dict, operation, *, runtime_device: str | None = None):
                 """Reuse a completed stage only when settings and its files still match."""
                 previous = manifest["stages"].get(name, {})
                 artifacts = previous.get("artifacts", [])
@@ -101,12 +112,20 @@ def process_video(
                 save_json(manifest_path, manifest)
                 started = time.monotonic()
                 result, artifacts, result_path = operation()
-                manifest["stages"][name].update({
+                stage_record = {
                     "status": "completed", "artifacts": artifacts, "result_path": result_path,
                     "duration_seconds": round(time.monotonic() - started, 3),
-                })
+                }
+                if runtime_device is not None:
+                    stage_record["device"] = runtime_device
+                manifest["stages"][name].update(stage_record)
                 save_json(manifest_path, manifest)
-                LOGGER.info("Completed %s in %.1f seconds", name, time.monotonic() - started)
+                LOGGER.info(
+                    "Completed %s in %.1f seconds%s",
+                    name,
+                    time.monotonic() - started,
+                    f" on {runtime_device}" if runtime_device else "",
+                )
                 return result
 
             LOGGER.info("[2/7] Inspecting video")
@@ -153,7 +172,12 @@ def process_video(
                 LOGGER.info("[4/7] Detecting faces and matching anonymous characters")
                 # Face processing has its own per-frame checkpoint; interrupted runs reuse it.
                 manifest["current_stage"] = "faces"
-                manifest["stages"]["faces"] = {"status": "running", "settings": asdict(face_settings)}
+                face_stage_settings = {
+                    **asdict(face_settings),
+                    "device_preference": device,
+                    "device": resolved_device,
+                }
+                manifest["stages"]["faces"] = {"status": "running", "settings": face_stage_settings}
                 save_json(manifest_path, manifest)
                 if skip_faces:
                     face_result = None
@@ -161,11 +185,15 @@ def process_video(
                     LOGGER.info("Skipping face matching: requested_by_user")
                 else:
                     started = time.monotonic()
-                    face_result = process_faces(scene_result["scenes"], folder, settings=face_settings, force=force)
+                    face_result = process_faces(
+                        scene_result["scenes"], folder, settings=face_settings, force=force, device=device,
+                    )
                     manifest["stages"]["faces"].update(
                         status="completed", result_path="characters.json",
                         duration_seconds=round(time.monotonic() - started, 3),
+                        device=resolved_device,
                     )
+                    LOGGER.info("Completed faces in %.1f seconds on %s", time.monotonic() - started, resolved_device)
                 attach_faces(scene_result["scenes"], face_result)
                 save_json(folder / "scenes.json", scene_result)
                 save_json(manifest_path, manifest)
@@ -199,12 +227,24 @@ def process_video(
                     save_json(folder / "transcript.json", result)
                     return result, ["transcript.json"], "transcript.json"
 
-                transcript = run_stage("transcription", {
-                    "model": model_name, "device": device, "language": language,
-                    "compute_type": "int8", "vad_filter": vad_filter, "beam_size": 5,
+                transcription_settings = {
+                    "model": model_name,
+                    "device_preference": device,
+                    "device": resolved_device,
+                    "language": language,
+                    "compute_type": whisper_compute_type(resolved_device),
+                    "vad_filter": vad_filter,
+                    "beam_size": 5,
                     "vad_parameters": {"threshold": vad_threshold} if vad_filter else None,
-                    "word_timestamps": True, "version": TRANSCRIPTION_VERSION,
-                }, prepare_transcript)
+                    "word_timestamps": True,
+                    "version": TRANSCRIPTION_VERSION,
+                }
+                transcript = run_stage(
+                    "transcription",
+                    transcription_settings,
+                    prepare_transcript,
+                    runtime_device=resolved_device,
+                )
 
             LOGGER.info("[7/7] Matching transcript segments to scenes")
             scene_result["scenes"] = match_transcript_to_scenes(scene_result["scenes"], transcript)
@@ -240,7 +280,13 @@ def main() -> int:
     parser.add_argument("--threshold", type=float, default=27.0, help="Lower values detect more cuts")
     parser.add_argument("--min-scene-seconds", type=float, default=0.6)
     parser.add_argument("--model", default="small", help="Whisper model name or local model directory")
-    parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument(
+        "--device",
+        choices=["auto", "cuda", "cpu"],
+        default=os.environ.get("INGESTION_DEVICE", "auto"),
+        help="Compute device for transcription and faces (default: auto). "
+        "Override with INGESTION_DEVICE. Use cpu to force CPU-only.",
+    )
     parser.add_argument("--language", help="Language code, e.g. en or mk; omit to detect automatically")
     parser.add_argument("--stage", choices=["all", "scenes", "transcription", "faces"], default="all", help="Run only one stage and stop; default runs the full CLI pipeline")
     parser.add_argument("--skip-transcription", action="store_true")

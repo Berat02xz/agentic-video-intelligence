@@ -230,8 +230,10 @@ class TranscriptTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows GPU library check")
     def test_missing_gpu_libraries_give_actionable_error(self):
-        with patch("ctypes.WinDLL", side_effect=OSError("missing")):
-            with self.assertRaisesRegex(RuntimeError, "--device cpu"):
+        with patch("preprocessing.device.cuda_runtime_available", return_value=True), patch(
+            "ctypes.WinDLL", side_effect=OSError("missing"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "INGESTION_DEVICE=cpu"):
                 transcribe_audio(Path("audio.wav"), device="cuda")
 
 

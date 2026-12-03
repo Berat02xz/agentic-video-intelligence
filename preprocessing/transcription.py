@@ -5,6 +5,8 @@ import math
 import os
 from pathlib import Path
 
+from .device import resolve_ingestion_device, whisper_compute_type
+
 LOGGER = logging.getLogger(__name__)
 TRANSCRIPTION_VERSION = 2
 DEFAULT_VAD_THRESHOLD = 0.35
@@ -18,7 +20,7 @@ def validate_vad_threshold(value: float) -> None:
 
 
 def transcribe_audio(
-    audio: Path, model_name: str = "small", device: str = "cpu",
+    audio: Path, model_name: str = "small", device: str = "auto",
     language: str | None = None, vad_filter: bool = True,
     vad_threshold: float = DEFAULT_VAD_THRESHOLD,
 ) -> dict:
@@ -26,12 +28,14 @@ def transcribe_audio(
     validate_vad_threshold(vad_threshold)
     from faster_whisper import WhisperModel
 
+    resolved, _fallback = resolve_ingestion_device(device)
+    compute_type = whisper_compute_type(resolved)
     vad_parameters = {"threshold": vad_threshold} if vad_filter else None
-    LOGGER.info("Loading Whisper model '%s' on %s (INT8)", model_name, device)
+    LOGGER.info("Loading Whisper model '%s' on %s (%s)", model_name, resolved, compute_type)
     LOGGER.info("Word timestamps enabled; speech filtering (VAD)=%s, parameters=%s", vad_filter, vad_parameters)
     LOGGER.info("The first run downloads the model; later runs use its local cache")
     try:
-        if device == "cuda" and os.name == "nt":
+        if resolved == "cuda" and os.name == "nt":
             import ctypes
 
             # Check before inference: missing native libraries can abort the process.
@@ -40,7 +44,7 @@ def transcribe_audio(
                     ctypes.WinDLL(library)
                 except OSError as error:
                     raise RuntimeError(f"Required GPU library is unavailable: {library}") from error
-        model = WhisperModel(model_name, device=device, compute_type="int8")
+        model = WhisperModel(model_name, device=resolved, compute_type=compute_type)
         segments, info = model.transcribe(
             str(audio), language=language, beam_size=5,
             vad_filter=vad_filter, vad_parameters=vad_parameters, word_timestamps=True,
@@ -99,10 +103,10 @@ def transcribe_audio(
             "segments": result,
         }
     except RuntimeError as error:
-        if device == "cuda":
+        if resolved == "cuda":
             raise RuntimeError(
                 "GPU transcription failed. Check CUDA/cuDNN and available VRAM, "
-                "or rerun with --device cpu. Original error: " + str(error)
+                "or rerun with --device cpu / INGESTION_DEVICE=cpu. Original error: " + str(error)
             ) from error
         raise
 

@@ -10,6 +10,13 @@ from unittest.mock import MagicMock, patch
 from postprocess.ingestion import ProcessingJobs, Progress, analysis_environment, public_status, write_status
 
 
+def preprocess_stage_from_command(command):
+    if "process.analyze_frames" in command:
+        return "analysis"
+    index = command.index("--stage")
+    return command[index + 1]
+
+
 def complete_stage(folder, stage, analysis_status="completed"):
     manifest = json.loads((folder / "manifest.json").read_text()) if (folder / "manifest.json").exists() else {}
     manifest.setdefault("stages", {})[stage] = {"status": "completed"}
@@ -160,7 +167,7 @@ class IngestionTests(unittest.TestCase):
         def runner(command, folder, progress):
             calls.append(command)
             entered.set(); release.wait(3)
-            complete_stage(folder, command[-1])
+            complete_stage(folder, preprocess_stage_from_command(command))
             return 0
         manager = ProcessingJobs(self.root, runner)
         try:
@@ -173,7 +180,9 @@ class IngestionTests(unittest.TestCase):
             release.set(); manager.close()
         self.assertEqual(len(calls), 1)
         self.assertIn("preprocessing.process_video", calls[0])
-        self.assertEqual(calls[0][-2:], ["--stage", "scenes"])
+        self.assertIn("--stage", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--stage") + 1], "scenes")
+        self.assertIn("--device", calls[0])
         self.assertEqual(public_status(self.folder)["status"], "waiting")
         self.assertEqual(public_status(self.folder)["next_stage"], "transcription")
         self.assertEqual(public_status(self.folder)["progress"], 1)
@@ -191,7 +200,7 @@ class IngestionTests(unittest.TestCase):
         calls = []
         def runner(command, folder, progress):
             calls.append(command)
-            stage = "analysis" if "process.analyze_frames" in command else command[-1]
+            stage = preprocess_stage_from_command(command)
             complete_stage(folder, stage)
             return 0
         manager = ProcessingJobs(self.root, runner)
