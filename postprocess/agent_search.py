@@ -8,6 +8,7 @@ from pathlib import Path
 from threading import BoundedSemaphore
 
 from .answer_validation import parse_answer_payload, validation_failure
+from .question_temporal import has_temporal_cue, temporal_neighbor_direction
 from .retrieval import VideoEvidence
 from .search_history import SearchMetrics
 
@@ -38,11 +39,18 @@ Use list_videos for exact duration. Browse ending scenes when an event is meant.
 For requests to find/show scenes return kind=scenes, found, and the matching scene_ids.
 For questions return kind=answer with concise plain text, found, and exact scene_ID references
 inline, e.g. scene_0001. Do not use Markdown links, HTML, or invented citations.
-Default to found=true and cite the best matching scenes. Character names never appear in
-frame evidence, so a missing name is not a reason for found=false; match the setting,
-action, objects or dialogue instead. Set found=false with empty scene_ids only when the
-asked event, line or object is clearly absent after searching, or the question's premise is
-contradicted by evidence (e.g. a different pill is taken). Then say nothing was found.
+Default to found=true and premise_supported=true only when retrieved scenes or dialogue
+directly support the answer. Character names never appear in frame evidence, so a missing
+name alone is not a reason for found=false; match setting, action, objects or dialogue.
+Trap questions about events that never happen (e.g. someone driving when no scene shows
+driving) require found=false, premise_supported=false, empty scene_ids, and text stating
+nothing was found or there is no evidence—never guess or cite loosely related scenes.
+Set found=false when the asked event, line or object is absent after searching, or the
+premise is contradicted (e.g. a different pill is taken).
+Temporal questions (before, after, right before, then, next, earlier, later, first, last):
+locate the anchor with search_video_segments or search_dialogue, then read neighboring
+scenes in timeline order via get_segment_context (direction before/after/both as needed,
+neighbors up to 6) and answer from that ordered sequence—not another global search.
 Search uses OR keywords, not vector search. Frame descriptions are literal and do not
 contain film jargon or character names. Translate cinematic or plot queries into
 observable visuals, postures, clothing, objects, settings or actions (for example,
@@ -57,9 +65,7 @@ context only when needed to answer accurately. Stop and answer as soon as you ha
 exact matching scenes. Say 'top matches', never claim completeness.
 For quotes, lines, or what was said, call search_dialogue or use include_dialogue=true
 on context reads. search_video_segments also searches transcript text when visual matches
-are weak. For questions about right before/after an event or a named time window, first
-find the anchor with search_video_segments or search_dialogue, then read neighboring
-scenes with get_segment_context instead of another global search. Convert mm:ss windows
+are weak. Convert mm:ss windows
 to seconds and pass time_min_seconds and time_max_seconds on search and browse tools.
 Inspect details when summaries are insufficient. Distinguish missing visual analysis
 from absence of an event. Only cite or select scene IDs actually retrieved by tools.
@@ -74,8 +80,9 @@ FORMAT = {"type": "json_schema", "name": "scene_search", "strict": True, "schema
     "properties": {"kind": {"type": "string", "enum": ["scenes", "answer"]},
                    "text": {"type": "string"},
                    "scene_ids": {"type": "array", "maxItems": 10, "items": {"type": "string"}},
-                   "found": {"type": "boolean", "description": "False when evidence does not support the premise or no reliable match exists."}},
-    "required": ["kind", "text", "scene_ids", "found"]}}
+                   "found": {"type": "boolean", "description": "False when evidence does not support the premise or no reliable match exists."},
+                   "premise_supported": {"type": "boolean", "description": "True only when returned tool evidence directly supports the question premise; false for not-found trap answers."}},
+    "required": ["kind", "text", "scene_ids", "found", "premise_supported"]}}
 
 
 def search(folder: Path, question: str, current_scene_id: str | None, playback_time: float, *, client=None, on_event=None, metrics=None):
@@ -106,8 +113,14 @@ def search(folder: Path, question: str, current_scene_id: str | None, playback_t
     model = os.environ.get("OPENAI_SEARCH_MODEL", "gpt-6-luna")
     tools = [{"type": "function", "name": t["name"], "description": t["description"], "parameters": t["inputSchema"], "strict": True}
              for t in evidence.rpc({"jsonrpc": "2.0", "id": 0, "method": "tools/list"})["result"]["tools"]]
-    inputs = [{"role": "user", "content": json.dumps({"question": question, "current_scene_id": current_scene_id,
-               "playback_time": playback_time, "video": evidence.overview()}, ensure_ascii=False)}]
+    payload = {"question": question, "current_scene_id": current_scene_id,
+               "playback_time": playback_time, "video": evidence.overview()}
+    if has_temporal_cue(question):
+        payload["temporal_hint"] = {
+            "neighbor_direction": temporal_neighbor_direction(question),
+            "instruction": "Use get_segment_context on the anchor scene with matching direction.",
+        }
+    inputs = [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
     trace, seen = [], set()
     usage = {"input_tokens": 0, "output_tokens": 0, "requests": 0}
     validation_retries = 0
@@ -191,14 +204,15 @@ def search(folder: Path, question: str, current_scene_id: str | None, playback_t
                     validation_retries += 1
                     inputs.append({"role": "user", "content": json.dumps({
                         "validation_error": reason,
-                        "instruction": "Revise your final JSON. Cite only retrieved scene IDs, or set found=false with no scene citations.",
+                        "instruction": "Revise your final JSON. Cite only retrieved scene IDs, or set found=false, premise_supported=false, with no scene citations.",
                     }, ensure_ascii=False)})
                     activity("waiting", "Revising answer after validation", round=turn + 1)
                     continue
-                if isinstance(value, dict) and set(value) == {"kind", "text", "scene_ids", "found"} and isinstance(value.get("scene_ids"), list):
+                if isinstance(value, dict) and set(value) == {"kind", "text", "scene_ids", "found", "premise_supported"} and isinstance(value.get("scene_ids"), list):
                     value["scene_ids"] = [s for s in value["scene_ids"] if isinstance(s, str) and s in seen and s in evidence.by_id]
                     if not value["found"]:
                         value["scene_ids"] = []
+                        value["premise_supported"] = False
                 else:
                     raise ValueError("The answer referenced unavailable evidence. Try rephrasing the question.") from None
             order = {s["scene_id"]: i for i, s in enumerate(evidence.scenes)}
