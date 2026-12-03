@@ -26,8 +26,11 @@ def call(name="get_video_scenes", arguments=None):
     return {"type": "function_call", "name": name, "call_id": "call_1", "arguments": json.dumps(arguments or {"offset": 0, "limit": 10})}
 
 
-def answer(kind="scenes", ids=None, text="Room matches.", found=True):
-    return {"type": "message", "content": [{"type": "output_text", "text": json.dumps({"kind": kind, "text": text, "scene_ids": ids or [], "found": found})}]}
+def answer(kind="scenes", ids=None, text="Room matches.", found=True, premise_supported=None):
+    supported = found if premise_supported is None else premise_supported
+    return {"type": "message", "content": [{"type": "output_text", "text": json.dumps({
+        "kind": kind, "text": text, "scene_ids": ids or [], "found": found, "premise_supported": supported,
+    })}]}
 
 
 class AgentSearchTests(unittest.TestCase):
@@ -55,6 +58,10 @@ class AgentSearchTests(unittest.TestCase):
         self.assertEqual((first["total"], first["next_offset"]), (2, 1))
         self.assertEqual(first["scenes"][0]["scene_id"], "scene_0001")
         self.assertEqual(evidence.call("get_segment_context", {"scene_id": "scene_0003", "neighbors": 1})["scenes"][0]["scene_id"], "scene_0002")
+        after_only = evidence.call("get_segment_context", {"scene_id": "scene_0001", "neighbors": 2, "direction": "after"})
+        self.assertEqual([scene["scene_id"] for scene in after_only["scenes"]], ["scene_0001", "scene_0002", "scene_0003"])
+        before_only = evidence.call("get_segment_context", {"scene_id": "scene_0003", "neighbors": 2, "direction": "before"})
+        self.assertEqual([scene["scene_id"] for scene in before_only["scenes"]], ["scene_0001", "scene_0002", "scene_0003"])
         with self.assertRaises(ValueError):
             evidence.call("get_segment_context", {"scene_id": "../../.env", "neighbors": 1})
         with self.assertRaises(ValueError):
@@ -200,7 +207,7 @@ class AgentSearchTests(unittest.TestCase):
         client = Mock()
         client.responses.create.side_effect = [
             response([call(arguments={"offset": 0, "limit": 3})]),
-            response([answer("answer", ids=[], text="No saved evidence shows Neo driving a car.", found=False)]),
+            response([answer("answer", ids=[], text="No saved evidence shows Neo driving a car.", found=False, premise_supported=False)]),
         ]
         result = search(self.folder, "When does Neo drive a car?", None, 0, client=client)
         self.assertFalse(result["found"])

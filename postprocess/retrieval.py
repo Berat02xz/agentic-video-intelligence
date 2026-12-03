@@ -249,8 +249,11 @@ class VideoEvidence:
                  {"query": {"type": "string", "maxLength": 500}, **paging}),
             tool("get_video_scenes", "Browse chronological scene summaries, including the ending. Use this for broad semantic coverage, or when keyword search misses synonyms. Paginate using next_offset. Constrain time_min_seconds and time_max_seconds when a question names a time window.",
                  {"include_dialogue": dialogue, **paging}),
-            tool("get_segment_context", "Read allowed visual evidence for a scene and up to six neighbors each side: summary, setting, objects, subjects, visible actions and character actions without identity data. Dialogue is opt-in. Use neighbors=6 when a hit lands in an action sequence to find the exact peak moment, and for what happened right before/after an anchor scene.",
-                 {"scene_id": {"type": "string"}, "neighbors": {"type": "integer", "minimum": 0, "maximum": 6}, "include_dialogue": dialogue}),
+            tool("get_segment_context", "Read allowed visual evidence for a scene and neighboring scenes in timeline order. Default direction=both returns up to neighbors scenes on each side. Use direction=before or after for right before/after questions after locating the anchor scene. Dialogue is opt-in. Prefer neighbors=6 in action sequences; ordered scenes answer temporal before/after questions.",
+                 {"scene_id": {"type": "string"}, "neighbors": {"type": "integer", "minimum": 0, "maximum": 6},
+                  "direction": {"type": "string", "enum": ["both", "before", "after"],
+                                "description": "Which neighboring scenes to include relative to scene_id. both (default) is symmetric; before/after return timeline-ordered windows for temporal questions."},
+                  "include_dialogue": dialogue}),
         ]
 
     @staticmethod
@@ -271,6 +274,8 @@ class VideoEvidence:
                     complete[key] = 0.0
             elif schema["type"] == "integer":
                 complete[key] = 0
+            elif schema["type"] == "string" and "enum" in schema:
+                complete[key] = "both" if "both" in schema["enum"] else schema["enum"][0]
             else:
                 raise ValueError("Unknown tool or invalid arguments.")
         return complete
@@ -296,6 +301,9 @@ class VideoEvidence:
             elif schema["type"] == "boolean":
                 if type(value) is not bool:
                     raise ValueError("Invalid dialogue option.")
+            elif schema.get("enum"):
+                if not isinstance(value, str) or value not in schema["enum"]:
+                    raise ValueError("Invalid neighbor direction.")
             elif not isinstance(value, str) or len(value) > schema.get("maxLength", 500):
                 raise ValueError("Invalid tool text.")
         if name == "list_videos":
@@ -305,7 +313,14 @@ class VideoEvidence:
                 raise ValueError("Unknown scene ID.")
             index = self.scenes.index(self.by_id[arguments["scene_id"]])
             n = arguments["neighbors"]
-            return {"scenes": [self.project(scene, arguments["include_dialogue"]) for scene in self.scenes[max(0, index - n):index + n + 1]]}
+            direction = arguments["direction"]
+            if direction == "before":
+                window = self.scenes[max(0, index - n):index + 1]
+            elif direction == "after":
+                window = self.scenes[index:index + n + 1]
+            else:
+                window = self.scenes[max(0, index - n):index + n + 1]
+            return {"scenes": [self.project(scene, arguments["include_dialogue"]) for scene in window]}
         windowed = scenes_in_time_window(self.scenes, arguments["time_min_seconds"], arguments["time_max_seconds"])
         include_dialogue = arguments.get("include_dialogue", False)
         if name == "search_video_segments":

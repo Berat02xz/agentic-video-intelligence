@@ -5,7 +5,7 @@ import re
 
 from .retrieval import STOP_WORDS, canonical_stem, content_tokens, searchable_parts, stem_sequence
 
-ANSWER_KEYS = frozenset({"kind", "text", "scene_ids", "found"})
+ANSWER_KEYS = frozenset({"kind", "text", "scene_ids", "found", "premise_supported"})
 PREMISE_COVERAGE_MIN = 0.5
 QUESTION_STOP_WORDS = frozenset({
     "clip", "clips", "describe", "did", "does", "explain", "film", "find", "give", "happen", "happens",
@@ -20,13 +20,17 @@ def parse_answer_payload(text: str) -> dict:
 
 def grounding_issue(value: dict, evidence, seen: set[str]) -> str | None:
     if set(value) != ANSWER_KEYS:
-        return "Answer JSON must contain only kind, text, scene_ids, and found."
+        return "Answer JSON must contain only kind, text, scene_ids, found, and premise_supported."
     if value["kind"] not in {"scenes", "answer"}:
         return "kind must be scenes or answer."
     if not isinstance(value["text"], str) or not isinstance(value["scene_ids"], list):
         return "text must be a string and scene_ids must be an array."
     if not isinstance(value["found"], bool):
         return "found must be a boolean."
+    if not isinstance(value["premise_supported"], bool):
+        return "premise_supported must be a boolean."
+    if value["found"] != value["premise_supported"]:
+        return "found and premise_supported must match: both true when evidence supports the question premise, both false when it does not."
     refs = set(re.findall(r"\bscene_[A-Za-z0-9_-]+\b", value.get("text", "")))
     if not value["found"]:
         if value["scene_ids"] or refs:
