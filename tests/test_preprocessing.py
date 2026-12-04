@@ -236,6 +236,33 @@ class TranscriptTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "INGESTION_DEVICE=cpu"):
                 transcribe_audio(Path("audio.wav"), device="cuda")
 
+    def test_whisper_model_load_retries_int8_after_cuda_failure(self):
+        from types import SimpleNamespace
+
+        segments = []
+        with patch("preprocessing.transcription.resolve_ingestion_device", return_value=("cuda", False)), patch(
+            "preprocessing.transcription.whisper_compute_type", return_value="float16"
+        ), patch("faster_whisper.WhisperModel") as model:
+            model.side_effect = [RuntimeError("float16 unsupported"), model.return_value]
+            model.return_value.transcribe.return_value = (
+                iter(segments), SimpleNamespace(language="en", language_probability=1.0, duration=1.0),
+            )
+            result = transcribe_audio(Path("audio.wav"), device="cuda", model_name="tiny")
+        self.assertEqual(model.call_args_list[-1].kwargs["compute_type"], "int8")
+        self.assertEqual(result["compute_type"], "int8")
+
+    def test_transcription_records_requested_compute_type_when_load_succeeds(self):
+        from types import SimpleNamespace
+
+        with patch("preprocessing.transcription.resolve_ingestion_device", return_value=("cpu", False)), patch(
+            "preprocessing.transcription.whisper_compute_type", return_value="int8"
+        ), patch("faster_whisper.WhisperModel") as model:
+            model.return_value.transcribe.return_value = (
+                iter([]), SimpleNamespace(language="en", language_probability=1.0, duration=1.0),
+            )
+            result = transcribe_audio(Path("audio.wav"), model_name="tiny")
+        self.assertEqual(result["compute_type"], "int8")
+
 
 class PipelineTests(unittest.TestCase):
     """Exercise saved state and failures without expensive media/model work."""

@@ -7,7 +7,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
-from postprocess.ingestion import ProcessingJobs, Progress, analysis_environment, public_status, write_status
+from postprocess.ingestion import (
+    ProcessingJobs,
+    Progress,
+    analysis_environment,
+    ingestion_device_preference,
+    preprocessing_environment,
+    public_status,
+    write_status,
+)
 
 
 def preprocess_stage_from_command(command):
@@ -144,6 +152,37 @@ class IngestionTests(unittest.TestCase):
             self.assertEqual(environment["OPENAI_API_KEY"], "project-key")
             self.assertEqual(environment["OPENAI_MODEL"], "project-model")
             self.assertEqual(os.environ["OPENAI_API_KEY"], "inherited-key")
+
+    def test_worker_reads_ingestion_device_from_project_env(self):
+        (self.root / ".env").write_text("INGESTION_DEVICE=cpu\n", encoding="utf-8")
+        with patch("postprocess.ingestion.PROJECT_ROOT", self.root), patch.dict(os.environ, {"INGESTION_DEVICE": "cuda"}, clear=False):
+            self.assertEqual(ingestion_device_preference(), "cpu")
+            self.assertEqual(preprocessing_environment()["INGESTION_DEVICE"], "cpu")
+
+    def test_worker_passes_project_device_to_preprocessing_subprocess(self):
+        (self.root / ".env").write_text("INGESTION_DEVICE=cpu\n", encoding="utf-8")
+        captured = {}
+
+        class FakePopen:
+            def __init__(self, command, **kwargs):
+                captured["env"] = kwargs.get("env")
+                self.stdout = iter([])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def wait(self):
+                return 0
+
+        command = ["python", "-m", "preprocessing.process_video", str(self.source), "--stage", "scenes"]
+        with patch("postprocess.ingestion.PROJECT_ROOT", self.root), patch(
+            "postprocess.ingestion.subprocess.Popen", FakePopen
+        ):
+            ProcessingJobs.run_command(command, self.folder, Progress(self.folder, {"status": "running"}))
+        self.assertEqual(captured["env"]["INGESTION_DEVICE"], "cpu")
 
     def test_expired_key_stops_before_preparing_or_sending_frames_and_reports_the_reason(self):
         from openai import APIStatusError

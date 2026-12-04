@@ -12,6 +12,22 @@ TRANSCRIPTION_VERSION = 2
 DEFAULT_VAD_THRESHOLD = 0.35
 
 
+def _load_whisper_model(model_name: str, device: str, compute_type: str):
+    from faster_whisper import WhisperModel
+
+    try:
+        return WhisperModel(model_name, device=device, compute_type=compute_type), compute_type
+    except Exception as error:
+        if device != "cuda" or compute_type == "int8":
+            raise
+        LOGGER.warning(
+            "Whisper model load failed with compute_type=%s; retrying with int8. Error: %s",
+            compute_type,
+            error,
+        )
+        return WhisperModel(model_name, device=device, compute_type="int8"), "int8"
+
+
 def validate_vad_threshold(value: float) -> None:
     """Reject unusable speech thresholds before loading a model or writing outputs."""
     if (isinstance(value, bool) or not isinstance(value, (int, float))
@@ -44,7 +60,7 @@ def transcribe_audio(
                     ctypes.WinDLL(library)
                 except OSError as error:
                     raise RuntimeError(f"Required GPU library is unavailable: {library}") from error
-        model = WhisperModel(model_name, device=resolved, compute_type=compute_type)
+        model, compute_type = _load_whisper_model(model_name, resolved, compute_type)
         segments, info = model.transcribe(
             str(audio), language=language, beam_size=5,
             vad_filter=vad_filter, vad_parameters=vad_parameters, word_timestamps=True,
@@ -100,6 +116,7 @@ def transcribe_audio(
             "language_probability": float(info.language_probability),
             "audio_duration": float(info.duration),
             "vad_filter": vad_filter, "vad_parameters": vad_parameters,
+            "compute_type": compute_type,
             "segments": result,
         }
     except RuntimeError as error:

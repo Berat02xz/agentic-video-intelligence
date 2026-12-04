@@ -14,6 +14,8 @@ ENV_VAR = "INGESTION_DEVICE"
 
 _CUDA_FALLBACK_LOGGED = False
 
+_WHISPER_CUDA_COMPUTE_PREFERENCE = ("float16", "int8_float16", "int8_float32", "int8")
+
 
 def validate_device_preference(preference: str) -> None:
     if preference not in DEVICE_CHOICES:
@@ -34,7 +36,7 @@ def torch_cuda_available() -> bool:
         return False
 
 
-def onnx_cuda_available() -> bool:
+def onnx_cuda_provider_listed() -> bool:
     try:
         import onnxruntime as ort
 
@@ -43,8 +45,35 @@ def onnx_cuda_available() -> bool:
         return False
 
 
+def ctranslate_cuda_device_count() -> int:
+    try:
+        import ctranslate2
+
+        return int(ctranslate2.get_cuda_device_count())
+    except (ImportError, AttributeError, OSError, TypeError):
+        return 0
+
+
+def onnx_cuda_usable() -> bool:
+    """True when ONNX Runtime can use CUDA, not merely when the provider is installed."""
+    if not onnx_cuda_provider_listed():
+        return False
+    if ctranslate_cuda_device_count() > 0:
+        return True
+    try:
+        import onnxruntime as ort
+
+        if hasattr(ort, "get_device"):
+            return str(ort.get_device()).upper() == "GPU"
+    except Exception:
+        return False
+    return False
+
+
 def cuda_runtime_available() -> bool:
-    return torch_cuda_available() or onnx_cuda_available()
+    if ctranslate_cuda_device_count() > 0:
+        return True
+    return onnx_cuda_usable()
 
 
 def resolve_ingestion_device(preference: str) -> tuple[ResolvedDevice, bool]:
@@ -55,7 +84,7 @@ def resolve_ingestion_device(preference: str) -> tuple[ResolvedDevice, bool]:
     if preference == "cuda":
         if not cuda_runtime_available():
             raise ValueError(
-                "CUDA was requested but is not available. Install a CUDA-enabled PyTorch wheel "
+                "CUDA was requested but no usable GPU was detected. Install a CUDA-enabled PyTorch wheel "
                 "and onnxruntime-gpu (see README), or use --device cpu / INGESTION_DEVICE=cpu."
             )
         return "cuda", False
@@ -69,19 +98,39 @@ def log_cuda_fallback_once(preference: str) -> None:
     if preference != "auto" or _CUDA_FALLBACK_LOGGED:
         return
     LOGGER.info(
-        "CUDA is not available; using CPU for ingestion "
+        "No usable CUDA GPU detected; using CPU for ingestion "
         "(set %s=cpu or --device cpu to silence this, or install GPU stacks from the README).",
         ENV_VAR,
     )
     _CUDA_FALLBACK_LOGGED = True
 
 
+def whisper_supported_cuda_compute_types() -> set[str]:
+    try:
+        import ctranslate2
+
+        return set(ctranslate2.get_supported_compute_types("cuda"))
+    except (ImportError, AttributeError, OSError, TypeError, RuntimeError):
+        return set()
+
+
 def whisper_compute_type(device: ResolvedDevice) -> str:
-    return "float16" if device == "cuda" else "int8"
+    if device == "cpu":
+        return "int8"
+    supported = whisper_supported_cuda_compute_types()
+    for choice in _WHISPER_CUDA_COMPUTE_PREFERENCE:
+        if choice in supported:
+            return choice
+    if "int8" in supported:
+        return "int8"
+    raise RuntimeError(
+        "CUDA was selected but CTranslate2 reports no supported GPU compute types. "
+        "Use --device cpu / INGESTION_DEVICE=cpu."
+    )
 
 
 def onnx_execution_providers(device: ResolvedDevice) -> list[str]:
-    if device == "cuda" and onnx_cuda_available():
+    if device == "cuda" and onnx_cuda_usable():
         return ["CUDAExecutionProvider", "CPUExecutionProvider"]
     return ["CPUExecutionProvider"]
 

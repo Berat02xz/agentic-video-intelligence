@@ -245,6 +245,11 @@ def process_video(
                     prepare_transcript,
                     runtime_device=resolved_device,
                 )
+                actual_compute_type = transcript.get("compute_type")
+                if actual_compute_type and actual_compute_type != transcription_settings["compute_type"]:
+                    transcription_settings["compute_type"] = actual_compute_type
+                    manifest["stages"]["transcription"]["settings"]["compute_type"] = actual_compute_type
+                    save_json(manifest_path, manifest)
 
             LOGGER.info("[7/7] Matching transcript segments to scenes")
             scene_result["scenes"] = match_transcript_to_scenes(scene_result["scenes"], transcript)

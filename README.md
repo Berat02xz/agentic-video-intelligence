@@ -114,7 +114,7 @@ By default, local ingestion uses **`--device auto`** (or `INGESTION_DEVICE=auto`
 
 | Stage | GPU stack | Notes |
 | --- | --- | --- |
-| **Transcription** | `faster-whisper` + CTranslate2 CUDA | **float16** on GPU, **int8** on CPU (Pascal / GTX 10-series friendly; no bf16 or flash-attn) |
+| **Transcription** | `faster-whisper` + CTranslate2 CUDA | Picks the best supported GPU compute type (float16 when supported, otherwise int8 variants). Older Pascal GPUs (e.g. GTX 1080 Ti) automatically use **int8**; CPU always uses **int8**. |
 | **Faces** | `insightface` + **onnxruntime-gpu** | `CUDAExecutionProvider` first, then CPU |
 | **Scenes / audio** | PySceneDetect, FFmpeg, PyAV | CPU only |
 
@@ -128,16 +128,16 @@ pip install onnxruntime-gpu==1.31.0
 # faster-whisper pulls CTranslate2; CUDA DLLs ship with the GPU PyTorch/CUDA stack you install.
 ```
 
-Ensure NVIDIA drivers and [CUDA 12.x cuDNN](https://developer.nvidia.com/cudnn) match your PyTorch CUDA build (`cublas64_12.dll`, `cudnn64_9.dll` on Windows). If GPU init fails, preprocessing prints a clear error suggesting CPU override.
+Ensure NVIDIA drivers and [CUDA 12.x cuDNN](https://developer.nvidia.com/cudnn) match your PyTorch CUDA build (`cublas64_12.dll`, `cudnn64_9.dll` on Windows). If GPU init fails, preprocessing prints a clear error suggesting CPU override. **`--device auto`** only selects CUDA when a usable GPU is detected (not merely because `onnxruntime-gpu` is installed).
 
-**Force CPU** (no GPU detection):
+**Force CPU** (skip GPU auto-detection):
 
 ```powershell
 $env:INGESTION_DEVICE = "cpu"
 .\.venv\Scripts\python.exe -m preprocessing.process_video .\video.mp4 --device cpu
 ```
 
-The web UI worker reads `INGESTION_DEVICE` when spawning preprocessing. Completed stages record `device` and `duration_seconds` in `data/<sha256>/manifest.json`.
+The web UI worker loads `INGESTION_DEVICE` from the project `.env` (same precedence as API keys) when spawning preprocessing. Completed stages record `device`, `compute_type` (transcription), and `duration_seconds` in `data/<sha256>/manifest.json`.
 
 ### Tests
 
