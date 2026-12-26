@@ -1,5 +1,5 @@
 import { memo, useEffect, useId, useRef, useState } from "react"
-import { ChevronUp, LoaderCircle, Plus, Upload, X } from "lucide-react"
+import { Check, ChevronUp, LoaderCircle, Pencil, Plus, Trash2, Upload, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { WorkspaceSearch, type WorkspaceSearchProps, type WorkspaceActivity } from "@/components/workspace-search"
 import type { UploadProgress } from "@/lib/upload-video"
@@ -9,6 +9,7 @@ interface Props {
   videos: Video[]; videoId: string; onVideo: (id: string) => void
   onUpload: (file: File, onProgress: (progress: UploadProgress) => void) => Promise<void>; onRename: (id: string, name: string) => Promise<void>
   onResume: (id: string, stage: string) => Promise<void>
+  onDelete: (id: string) => Promise<void>
   loading?: boolean; preview?: ProcessingStatus | null; reducedMotion?: boolean
   search: WorkspaceSearchProps; onActivityChange?: (running: boolean) => void
 }
@@ -16,7 +17,7 @@ export function projectTitle(video?: Video) {
   return video?.project_name || video?.title.replace(/\.[^.]+$/, "").replaceAll("_", " ") || "Untitled project"
 }
 
-export const SiteHeader = memo(function SiteHeader({ videos, videoId, onVideo, onUpload, onRename, onResume, loading = false, preview, reducedMotion = false, search, onActivityChange }: Props) {
+export const SiteHeader = memo(function SiteHeader({ videos, videoId, onVideo, onUpload, onRename, onDelete, onResume, loading = false, preview, reducedMotion = false, search, onActivityChange }: Props) {
   const video = videos.find(item => item.video_id === videoId)
   const fileInput = useRef<HTMLInputElement>(null)
   const picker = useRef<HTMLDivElement>(null)
@@ -89,6 +90,13 @@ export const SiteHeader = memo(function SiteHeader({ videos, videoId, onVideo, o
     catch (reason) { setError(reason instanceof Error ? reason.message : "Could not rename project.") }
     finally { setBusy(false) }
   }
+  async function deleteProject(item: Video) {
+    if (busy || !window.confirm(`Permanently delete “${projectTitle(item)}” and its saved project files, including the stored video copy?`)) return
+    setError(""); setBusy(true)
+    try { await onDelete(item.video_id); closePicker() }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "Could not delete project.") }
+    finally { setBusy(false); requestAnimationFrame(() => trigger.current?.focus()) }
+  }
   const activity: WorkspaceActivity | null = showProgress ? {
     videoId, faces: job?.face_previews, characterCount: job?.character_count,
     phase: loading ? "queued" : transfer ? "upload" : starting ? "queued" : job?.phase || "queued",
@@ -107,7 +115,7 @@ export const SiteHeader = memo(function SiteHeader({ videos, videoId, onVideo, o
               onClick={() => { if (open) closePicker(); else setOpen(true) }} onKeyDown={event => {
                 if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setOpen(true); requestAnimationFrame(() => picker.current?.querySelector<HTMLButtonElement>(".project-menu-title")?.focus()) }
               }}>
-              <span className="project-title">{video ? projectTitle(video) : "Projects"}</span><ChevronUp className="project-chevron" />
+              <span className="project-title" title={video ? projectTitle(video) : undefined}>{video ? projectTitle(video) : "Projects"}</span><ChevronUp className="project-chevron" />
             </Button>
           <div className="project-expansion" aria-hidden={!open} inert={!open}>
           <div id={menuId} aria-label="Projects" role="region" className="project-menu" data-project-menu data-open={open}><div className="project-menu-scroll">
@@ -117,15 +125,16 @@ export const SiteHeader = memo(function SiteHeader({ videos, videoId, onVideo, o
               return <div key={item.video_id} className="project-menu-row" data-current={item.video_id === videoId}>
               {editing && item.video_id === videoId ? <form className="project-rename" onSubmit={event => { event.preventDefault(); void saveName() }}>
                 <input autoFocus aria-label="Project name" value={name} maxLength={100} disabled={busy} onFocus={event => event.currentTarget.select()} onChange={event => setName(event.target.value)} onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setEditing(false) } }} />
-                <Button variant="ghost" aria-label="Save project name" type="submit" disabled={busy || !name.trim()}>{busy ? "Saving…" : "Save"}</Button>
-                <Button variant="ghost" aria-label="Cancel rename" type="button" disabled={busy} onClick={() => setEditing(false)}>Cancel</Button>
+                <Button variant="ghost" size="icon-sm" className="project-icon" aria-label="Save project name" title="Save project name" type="submit" disabled={busy || !name.trim()}>{busy ? <LoaderCircle className="animate-spin" /> : <Check />}</Button>
+                <Button variant="ghost" size="icon-sm" className="project-icon" aria-label="Cancel rename" title="Cancel rename" type="button" disabled={busy} onClick={() => setEditing(false)}><X /></Button>
               </form> : <>
                 <button className="project-menu-title" aria-label={`Open ${projectTitle(item)}`} aria-current={item.video_id === videoId ? "true" : undefined} onClick={() => { onVideo(item.video_id); setError(""); setProgress(""); closePicker(); trigger.current?.focus() }}>{projectTitle(item)}</button>
                 {action && <button className="project-menu-process" disabled={preview !== undefined || loading || Boolean(resuming) || busy} title={itemJob?.message} onClick={() => { void resume(item.video_id, action.stage) }}>
                   {resuming === item.video_id ? <LoaderCircle className="animate-spin" aria-hidden="true" /> : null}
                   {resuming === item.video_id ? "Starting…" : action.label}
                 </button>}
-                {item.video_id === videoId && <button className="project-menu-edit" aria-label="Rename project" disabled={busy} onClick={() => { setName(projectTitle(video)); setEditing(true); setError("") }}>Edit</button>}
+                {item.video_id === videoId && <Button variant="ghost" size="icon-sm" className="project-icon" aria-label="Rename project" title="Rename project" disabled={busy} onClick={() => { setName(projectTitle(video)); setEditing(true); setError("") }}><Pencil /></Button>}
+                <Button variant="ghost" size="icon-sm" className="project-icon project-delete" aria-label={`Delete ${projectTitle(item)}`} title="Delete project" disabled={busy || loading || Boolean(resuming) || ["queued", "running"].includes(itemJob?.status || "")} onClick={() => { void deleteProject(item) }}><Trash2 /></Button>
               </>}
             </div>})}
             <Button className="project-add" variant="ghost" aria-label="Upload video" disabled={busy} onClick={() => { closePicker(); fileInput.current?.click() }}>{busy ? <LoaderCircle className="animate-spin" /> : <Plus />}Add a project</Button>

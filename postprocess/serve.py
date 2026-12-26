@@ -8,6 +8,7 @@ import math
 import os
 import re
 import shutil
+from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 from threading import Lock
 from functools import partial
@@ -211,7 +212,12 @@ class ViewerHandler(BaseHTTPRequestHandler):
                     service_tier = payload.get("service_tier", "standard") if isinstance(payload, dict) else "standard"
                     if not isinstance(service_tier, str):
                         raise ValueError("Choose Standard or Flex processing.")
-                    self.send_json({"processing": self.processing.start(folder, source, stage, service_tier)}, status=202)
+                    with PROJECT_LOCK:
+                        if not stored_video(folder):
+                            self.send_json({"error": "Video not found."}, status=404)
+                            return
+                        processing = self.processing.start(folder, source, stage, service_tier)
+                    self.send_json({"processing": processing}, status=202)
                 except json.JSONDecodeError:
                     self.send_json({"error": "This stage cannot start yet. Refresh the project and complete the earlier stage first."}, status=409)
                 except ValueError as error:
@@ -359,6 +365,42 @@ class ViewerHandler(BaseHTTPRequestHandler):
             metrics.save(folder, run_status, run_result)
             SLOTS.release()
 
+    def do_DELETE(self):
+        if not self.allow_write():
+            return
+        match = re.fullmatch(r"/api/videos/([A-Za-z0-9_-]{1,128})", urlsplit(self.path).path)
+        if not match:
+            self.send_error(404)
+            return
+        from filelock import FileLock, Timeout
+
+        folder = self.data_dir / match[1]
+        try:
+            with TemporaryDirectory(prefix=".delete-", dir=self.data_dir) as staging:
+                with PROJECT_LOCK, ExitStack() as locks:
+                    if (folder.resolve() != folder or not folder.is_dir()
+                            or not ((folder / "analysis" / "scenes_analysis.json").is_file() or stored_video(folder))):
+                        self.send_json({"error": "Video not found."}, status=404)
+                        return
+                    lock_paths = [folder / ".ingestion.lock", folder / ".preprocessing.lock"]
+                    analysis = folder / "analysis"
+                    if analysis.is_dir() and analysis.resolve() == analysis:
+                        lock_paths.append(analysis / ".process.lock")
+                    for path in lock_paths:
+                        if path.is_symlink():
+                            self.send_json({"error": "The project has an invalid processing lock."}, status=409)
+                            return
+                        locks.enter_context(FileLock(path, timeout=0))
+                    folder.rename(Path(staging) / folder.name)
+            self.send_json({"deleted": True})
+        except Timeout:
+            self.send_json({"error": "Wait for processing to finish before deleting this project."}, status=409)
+        except FileNotFoundError:
+            self.send_json({"error": "Video not found."}, status=404)
+        except OSError:
+            LOGGER.exception("Could not delete project")
+            self.send_json({"error": "Could not remove all project files."}, status=500)
+
     def do_PATCH(self):
         if not self.allow_write():
             return
@@ -482,7 +524,8 @@ class ViewerHandler(BaseHTTPRequestHandler):
         content_type = VIDEO_TYPES[target.suffix] if allowed_video else "application/json" if allowed_json else "image/jpeg"
         if allowed_image and "/.preview/" in relative:
             try:
-                target = ensure_preview(folder, relative)
+                with PROJECT_LOCK:
+                    target = ensure_preview(folder, relative)
             except (ValueError, FileNotFoundError):
                 self.send_error(404, "Preview source unavailable")
                 return

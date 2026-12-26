@@ -1,6 +1,15 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import { PreviewImage } from "@/components/preview-image"
 
+const waveformHeights = [3, 6, 12, 19, 11, 15, 8, 12, 5, 3]
+
+export function TranscriptionWave({ paused }: { paused: boolean }) {
+  return <span className="transcription-wave" aria-hidden="true" data-paused={paused}>
+    {waveformHeights.map((height, index) => <span key={index}
+      style={{ height, animationDelay: `${index * -95}ms` }} />)}
+  </span>
+}
+
 /** Only admin previews synthesize events. Live visuals use the existing status poll. */
 export function useStatusPreviewTick(active: boolean) {
   const [tick, setTick] = useState(0)

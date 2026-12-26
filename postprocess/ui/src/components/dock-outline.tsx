@@ -18,14 +18,12 @@ export function DockOutline({ joined }: { joined: boolean }) {
     return () => observer.disconnect()
   }, [])
   const { width, x, y, crownWidth, height } = geometry
-  const right = x + crownWidth, radius = Math.min(23, height / 2), bottom = y + height
+  const right = x + crownWidth, radius = Math.min(23, height / 2)
   const crown = `L ${x} ${y + radius} Q ${x} ${y} ${x + radius} ${y} H ${right - radius} Q ${right} ${y} ${right} ${y + radius}`
   const joinLeft = Math.min(10, Math.max(0, x - 24)), joinRight = Math.min(10, Math.max(0, width - right - 24))
-  const path = joined
-    ? `M 1 23 Q 1 1 ${Math.min(23, x)} 1 H ${x - joinLeft} Q ${x} 1 ${x} ${1 - joinLeft} ${crown} V ${1 - joinRight} Q ${right} 1 ${right + joinRight} 1 H ${width - Math.min(23, width - right)} Q ${width - 1} 1 ${width - 1} 23`
-    : `M ${x} ${bottom - radius} ${crown} V ${bottom - radius} Q ${right} ${bottom} ${right - radius} ${bottom} H ${x + radius} Q ${x} ${bottom} ${x} ${bottom - radius} Z`
+  const path = `M 1 23 Q 1 1 ${Math.min(23, x)} 1 H ${x - joinLeft} Q ${x} 1 ${x} ${1 - joinLeft} ${crown} V ${1 - joinRight} Q ${right} 1 ${right + joinRight} 1 H ${width - Math.min(23, width - right)} Q ${width - 1} 1 ${width - 1} 23`
   return <svg ref={svg} className="dock-outline" aria-hidden="true" focusable="false" data-joined={joined}
     viewBox={`0 -48 ${width} 74`} preserveAspectRatio="none">
-    <path className="dock-outline-base" d={path} />
+    {joined && <path className="dock-outline-base" d={path} />}
   </svg>
 }

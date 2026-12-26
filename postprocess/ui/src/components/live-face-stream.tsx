@@ -15,7 +15,7 @@ function FaceArrival({ face, index, capacity, paused, videoId, preview }: {
   const label = face.character_id.replace("character_", "Character ")
   return <span className="face-arrival" role="listitem" aria-hidden={!visible} data-paused={paused}
     title={`${label} added to face bank`} style={{ "--face-x": `${index * 40}px`, "--face-opacity": visible ? 1 - age * .65 : 0 } as CSSProperties}>
-    {preview ? <span className="processing-placeholder" role="img" aria-label={label} /> : failed ? <UserRound aria-label={label} /> : <PreviewImage videoId={videoId} path={face.reference_path} alt={label} width={32} height={32}
+    {preview || failed ? <UserRound role="img" aria-label={label} /> : <PreviewImage videoId={videoId} path={face.reference_path} alt={label} width={32} height={32}
       decoding="async" draggable={false} onError={() => setFailed(true)} />}
   </span>
 }

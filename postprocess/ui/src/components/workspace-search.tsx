@@ -10,7 +10,7 @@ import { ProjectActivity, ProjectProgress } from "@/components/project-progress"
 import { Button } from "@/components/ui/button"
 import { LiveFaceStream } from "@/components/live-face-stream"
 import { ApiRequestKpis } from "@/components/api-request-kpis"
-import { LiveFrameStream, SceneCutLine, UploadBytes, useStatusPreviewTick } from "@/components/processing-visuals"
+import { LiveFrameStream, SceneCutLine, TranscriptionWave, UploadBytes, useStatusPreviewTick } from "@/components/processing-visuals"
 import type { ApiRequestStats, FacePreview } from "@/lib/video"
 import { DEFAULT_BEAM, type BeamSettings } from "@/lib/beam-settings"
 
@@ -77,6 +77,7 @@ export const WorkspaceSearch = memo(function WorkspaceSearch({ query, onQuery, s
   const previewTick = useStatusPreviewTick(Boolean(activity?.preview && visualStage && !streamPaused && !reduced))
   const previewFaces = useMemo(() => Array.from({ length: 8 }, (_, index) => ({ character_id: `character_${String(previewTick + index + 1).padStart(3, "0")}`, reference_path: "" })), [previewTick])
   const faceBank = activity?.phase === "faces" && (Boolean(activity.videoId) || activity.preview) && !failed
+  const transcribing = Boolean(activity?.running && activity.phase === "transcription")
   return <footer className="workspace-footer" data-processing={Boolean(activity)} aria-label="Search and playback controls">
     <div className="footer-navigation">{navigation}</div>
     <div className="search-center" data-agent-state={activity ? undefined : agent?.phase}>
@@ -104,9 +105,15 @@ export const WorkspaceSearch = memo(function WorkspaceSearch({ query, onQuery, s
               <span className="project-progress-label" key={activity.label}>{activity.label}</span>
               {activity.running && activity.phase === "scenes" && <SceneCutLine count={(activity.sceneCount || 0) + (activity.preview ? previewTick : 0)} paused={streamPaused || reduced} preview={activity.preview} />}
               {activity.running && activity.phase === "upload" && <UploadBytes paused={streamPaused || reduced} />}
-              {faceBank ? <span className="project-progress-quantity">{activity.characterCount == null ? "Finding faces" : `${activity.characterCount} characters`}</span> : activity.phase !== "frames" && activity.count && <span className="project-progress-quantity">{activity.count}</span>}
-              {failed && activity.message ? <span className="project-progress-message" title={activity.message}>{activity.message}</span> : activity.detail && <span className="project-progress-count">{activity.detail}</span>}
+              {transcribing ? <div className="transcription-meta">
+                {activity.count && <span>{activity.count}</span>}
+                {activity.detail && <span>{activity.detail}</span>}
+              </div> : <>
+                {faceBank ? <span className="project-progress-quantity">{activity.characterCount == null ? "Finding faces" : `${activity.characterCount} characters`}</span> : activity.phase !== "frames" && activity.count && <span className="project-progress-quantity">{activity.count}</span>}
+                {failed && activity.message ? <span className="project-progress-message" title={activity.message}>{activity.message}</span> : activity.detail && <span className="project-progress-count">{activity.detail}</span>}
+              </>}
             </div>
+            {transcribing && <TranscriptionWave paused={reduced} />}
             {activity.api && <ApiRequestKpis metrics={activity.api} />}
             {activity.running && activity.phase === "frames" && <LiveFrameStream key={`${activity.videoId}-${activity.preview}`} done={(activity.done || 0) + (activity.preview ? previewTick : 0)} videoId={activity.videoId || ""} preview={activity.preview} paused={streamPaused} />}
             {faceBank && <>

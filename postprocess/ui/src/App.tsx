@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { AlertCircle, Film } from "lucide-react"
+import { AlertCircle } from "lucide-react"
 import { BorderBeam } from "border-beam"
 import { AppSidebar } from "@/components/app-sidebar"
 import { SiteHeader } from "@/components/site-header"
@@ -21,7 +21,6 @@ import { useAgentSearch, type AgentEvent, type AgentState } from "@/hooks/use-ag
 import { useProcessingStatus } from "@/hooks/use-processing-status"
 import { uploadVideoFile, type UploadProgress } from "@/lib/upload-video"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Skeleton } from "@/components/ui/skeleton"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { mediaUrl, prepareScenes, readJson, sceneAtTime,
@@ -119,17 +118,18 @@ export default function App() {
     return () => { cancelAnimationFrame(first); cancelAnimationFrame(second) }
   }, [pendingProjectId])
   useEffect(() => {
-    if (!video) return
+    if (!video && !dataProject.current) return
     const controller = new AbortController()
-    const switching = dataProject.current !== video.video_id
-    dataProject.current = video.video_id
+    const nextId = video?.video_id || ""
+    const switching = dataProject.current !== nextId
+    dataProject.current = nextId
     setLoading(switching || !scenes.length); setError("")
     if (switching) {
       questionContext.current = null
       setLoadedProjectId(""); setScenes([]); setSeekRequest(null); setRegistry({ characters: [] }); currentId.current = ""
       setQuery(""); setCharacters([]); setScope("all"); setMode("video"); setLoopSceneId(null); setActiveId(""); setPlaybackTime(0); setPanel(""); setView("explorer")
     }
-    if (!hasFrames) { setLoadedProjectId(video.video_id); setLoading(false); return () => controller.abort() }
+    if (!video || !hasFrames) { setLoadedProjectId(nextId); setLoading(false); return () => controller.abort() }
     Promise.all([
       readJson<Snapshot>(video.has_analysis === false ? `/api/videos/${encodeURIComponent(video.video_id)}/scenes` : mediaUrl(video.video_id, "analysis/scenes_analysis.json")!, controller.signal),
       video.has_characters ? readJson<Registry>(mediaUrl(video.video_id, "characters.json")!, controller.signal) : Promise.resolve({ characters: [] }),
@@ -161,6 +161,20 @@ export default function App() {
     const data: { project_name: string } = await response.json()
     setVideos(previous => previous.map(item => item.video_id === id ? { ...item, project_name: data.project_name } : item))
   }, [])
+  const deleteProject = useCallback(async (id: string) => {
+    const response = await fetch(`/api/videos/${encodeURIComponent(id)}`, { method: "DELETE" })
+    if (!response.ok) {
+      const detail = await response.json().catch(() => null)
+      throw new Error(detail?.error || `Could not delete project (HTTP ${response.status}).`)
+    }
+    const remaining = videos.filter(item => item.video_id !== id)
+    setVideos(previous => previous.filter(item => item.video_id !== id))
+    if (id === videoId) {
+      setPendingProjectId("")
+      setVideoId(remaining[0]?.video_id || "")
+      setDebug(previous => ({ ...previous, status: "live" }))
+    }
+  }, [videos, videoId])
   const saveAccent = useCallback(async (id: string, accent: AccentTheme, signal: AbortSignal) => {
     const response = await fetch(`/api/videos/${encodeURIComponent(id)}`, { method: "PATCH", signal,
       headers: { "Content-Type": "application/json" }, body: JSON.stringify({ accent_theme: accent }) })
@@ -290,13 +304,15 @@ export default function App() {
   }, [closePanel])
 
   const showAgentBeam = agent.phase === "thinking" && debug.beam.enabled && !debug.reducedMotion && !reducedMotion
-  return <TooltipProvider><div className="studio-shell" data-timeline-hidden={debug.hideTimeline}>
+  const timelineAvailable = hasFrames && !loading && scenes.length > 0
+  const timelineHidden = !timelineAvailable || debug.hideTimeline
+  return <TooltipProvider><div className="studio-shell" data-timeline-hidden={timelineHidden}>
     {showAgentBeam && <BorderBeam className="video-agent-beam-outer" size="pulse-outside" brightness={1.9} glowSize={1.4} aria-hidden="true"
       style={{ position: "absolute", inset: "var(--canvas-border) var(--canvas-border) calc(var(--footer-height) + var(--canvas-border))", zIndex: 0, pointerEvents: "none", borderRadius: "calc(var(--radius-shell) - var(--canvas-border))" }}
       css={`[data-beam="{id}"].video-agent-beam-outer::before, [data-beam="{id}"].video-agent-beam-outer [data-beam-bloom] { transform: none; }`}>
       <div className="video-agent-beam-shape" />
     </BorderBeam>}
-    <div className="video-studio" data-panel-open={Boolean(panel)} data-preparing={preparing} data-status-position={debug.position} data-reduced-motion={debug.reducedMotion} data-switching={switchingProject} data-timeline-hidden={debug.hideTimeline} data-video-blur={debug.blurVideo === null ? "auto" : debug.blurVideo ? "on" : "off"}>
+    <div className="video-studio" data-panel-open={Boolean(panel)} data-preparing={preparing} data-status-position={debug.position} data-reduced-motion={debug.reducedMotion} data-switching={switchingProject} data-timeline-hidden={timelineHidden} data-video-blur={debug.blurVideo === null ? "auto" : debug.blurVideo ? "on" : "off"}>
     <main className="canvas-frame" aria-label="Video analysis canvas">
       {showAgentBeam &&
         <BorderBeam className="video-agent-beam" size="pulse-inner" brightness={2.1} saturation={1.5} glowSize={1.4} aria-hidden="true"
@@ -309,18 +325,18 @@ export default function App() {
         mode={(view === "explorer" && !panel && !processingBusy) || view === "settings" ? mode : "inactive"} autoplay={preferences.autoplay} fit={false}
         seekRequest={seekRequest} onMode={setMode} onTime={updateTime} onFace={faceSelected}
         controlsHosts={controlsHosts} mediaRef={media} />
-        : <Empty className="canvas-empty"><EmptyHeader><EmptyMedia variant="icon"><Film /></EmptyMedia><EmptyTitle>A little context changes everything.</EmptyTitle><EmptyDescription>Open the project picker to add a video or find your next moment.</EmptyDescription></EmptyHeader></Empty>}
+        : <div className="canvas-empty"><p>{videos.length || error ? "No video available" : "No projects"}</p></div>}
       {scene && !switchingProject && video?.has_analysis !== false && <SceneInfo key={`context-${videoId}`} scene={scene} query={appliedQuery} videoId={videoId} references={references} onCharacter={filterCharacter} onSearch={searchContextWord} showRawJson={debug.showRawJson} />}
       {error && <Alert variant="destructive" className="canvas-error"><AlertCircle /><AlertTitle>Could not load analysis</AlertTitle><AlertDescription>{error}</AlertDescription></Alert>}
       {view === "settings" && <WorkspaceSettings tier={preferences.serviceTier} onTier={serviceTier => setPreferences(current => ({ ...current, serviceTier }))} whiteMode={preferences.theme === "light"} onWhiteModeChange={enabled => setPreferences(previous => ({ ...previous, theme: enabled ? "light" : "dark" }))} videoId={videoId} debug={debug} onChange={setDebug} onReset={() => setDebug(DEFAULT_DEBUG)} accent={accent} frames={loadedProjectId === videoId ? scenes.length : 0} loading={loading} job={video?.processing} onPlaybackHost={setPreviewPlaybackHost} preparing={preparing} agentState={agentSearch.state} />}
     </main>
-    <WorkspaceDock panel={panel} onClose={closePanel} joined={!debug.hideTimeline && !preparing && debug.position !== "center"} header={<SiteHeader videos={videos} videoId={videoId} onVideo={selectProject} onUpload={uploadVideo} onRename={renameProject} onResume={resumeProcessing} loading={switchingProject} preview={statusPreview} reducedMotion={debug.reducedMotion} onActivityChange={setProcessingBusy}
+    <WorkspaceDock panel={panel} onClose={closePanel} joined={!timelineHidden && debug.position !== "center"} header={<SiteHeader videos={videos} videoId={videoId} onVideo={selectProject} onUpload={uploadVideo} onRename={renameProject} onDelete={deleteProject} onResume={resumeProcessing} loading={switchingProject} preview={statusPreview} reducedMotion={debug.reducedMotion} onActivityChange={setProcessingBusy}
         search={{ query, onQuery: changeQuery, searchRef: search, resultCount: filtered.length, totalCount: scenes.length, filtered: hasFilters,
           navigation: <AppSidebar view={view} panel={panel} characters={characters} onView={changeView} onPanel={openPanel} />,
           pending: searchPending, onReset: resetFilters, disabled: loading || !scene, controlsVisible: Boolean(hasFrames && !preparing && !loading && scene), panelOpen: Boolean(panel),
           onPlayHost: setPlayHost, onActionsHost: setActionsHost, characterCount: characters.length, beam: debug.beam,
-          timelineVisible: !debug.hideTimeline && hasFrames && !loading && Boolean(scene), onHideTimeline: hideTimeline,
-          agent, onSend: sendAgent, onDismissAgent: resetFilters, agentScenes: scenesById, onAgentScene: goToAgentScene }} />} timeline={!loading && hasFrames && scenes.length > 0 && (!debug.hideTimeline || panel === "characters") && <SceneTimeline active={!panel || panel === "characters"} key={`timeline-${videoId}`} scenes={filtered} total={scenes.length} searchActive={Boolean(appliedQuery.trim()) || Boolean(agentFilterIds)} scene={scene} time={playbackTime} videoId={videoId} loopSceneId={loopSceneId} onSelect={selectScene} onLoop={loopScene} onSeek={seekTo} onReset={resetFilters} player={media} />}>
+          timelineVisible: !timelineHidden, onHideTimeline: hideTimeline,
+          agent, onSend: sendAgent, onDismissAgent: resetFilters, agentScenes: scenesById, onAgentScene: goToAgentScene }} />} timeline={timelineAvailable && (!timelineHidden || panel === "characters") && <SceneTimeline active={!panel || panel === "characters"} key={`timeline-${videoId}`} scenes={filtered} total={scenes.length} searchActive={Boolean(appliedQuery.trim()) || Boolean(agentFilterIds)} scene={scene} time={playbackTime} videoId={videoId} loopSceneId={loopSceneId} onSelect={selectScene} onLoop={loopScene} onSeek={seekTo} onReset={resetFilters} player={media} />}>
       {activePanel => activePanel === "scenes" ? <SceneBrowser scenes={filtered} total={scenes.length} videoId={videoId} activeId={scene?.source.scene_id || ""} loading={loading}
         searchActive={Boolean(appliedQuery.trim()) || Boolean(agentFilterIds)} characters={characters} scope={scope} counts={counts} pending={searchPending}
         onScope={value => { revealTimeline(); setScope(value) }} onCharacter={filterCharacter} onSelect={selectScene} onReset={resetFilters} />

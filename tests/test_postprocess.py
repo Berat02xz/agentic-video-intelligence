@@ -111,6 +111,27 @@ class ViewerTests(unittest.TestCase):
         _, _, library = self.request("/api/videos")
         self.assertIn(video, json.loads(library)["videos"])
 
+    def test_delete_removes_only_the_selected_project_and_rejects_busy_projects(self):
+        from filelock import FileLock
+
+        folder = self.root / "delete-fixture"
+        folder.mkdir()
+        (folder / "source.mp4").write_bytes(self.video)
+        (folder / "manifest.json").write_text('{"source_path":"source.mp4"}', encoding="utf-8")
+        (folder / "transcript.json").write_text("{}", encoding="utf-8")
+        alias = self.root / "delete-alias"
+        alias.symlink_to(folder, target_is_directory=True)
+        try:
+            self.assertEqual(self.request("/api/videos/delete-alias", method="DELETE")[0], 404)
+            with FileLock(folder / ".ingestion.lock"):
+                self.assertEqual(self.request("/api/videos/delete-fixture", method="DELETE")[0], 409)
+            self.assertTrue((folder / "transcript.json").is_file())
+            self.assertEqual(self.request("/api/videos/delete-fixture", method="DELETE")[0], 200)
+            self.assertFalse(folder.exists())
+            self.assertTrue((self.root / "example" / "source.mp4").is_file())
+        finally:
+            alias.unlink()
+
     def test_rename_survives_reload_and_preserves_pipeline_manifest(self):
         manifest = (self.root / "example" / "manifest.json").read_bytes()
         status, _, body = self.request("/api/videos/example", method="PATCH",

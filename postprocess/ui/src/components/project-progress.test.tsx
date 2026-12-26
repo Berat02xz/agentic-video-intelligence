@@ -10,7 +10,7 @@ beforeEach(() => vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: false, addE
 const status: ProcessingStatus = { status: "running", phase: "transcription", label: "Transcribing speech", done: 30, total: 120, progress: .25, transcript_count: 4 }
 const video: Video = { video_id: "test", title: "Film.mp4", has_characters: false, source_path: "source.mp4", processing: status }
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals() })
-function props() { return { videos: [video], videoId: "test", onVideo: vi.fn(), onUpload: vi.fn(), onRename: vi.fn(), onResume: vi.fn().mockResolvedValue(undefined),
+function props() { return { videos: [video], videoId: "test", onVideo: vi.fn(), onUpload: vi.fn(), onRename: vi.fn(), onDelete: vi.fn(), onResume: vi.fn().mockResolvedValue(undefined),
   search: { query: "", onQuery: vi.fn(), searchRef: { current: null }, resultCount: 3, totalCount: 3, filtered: false, onReset: vi.fn(), onPlayHost: vi.fn(), onActionsHost: vi.fn() } } }
 
 describe("live project bar", () => {

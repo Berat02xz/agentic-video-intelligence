@@ -451,6 +451,16 @@ describe("player and face inspection", () => {
 })
 
 describe("workspace interactions", () => {
+  it("keeps the project picker available without an empty timeline shelf", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce({ ok: true, json: async () => ({ videos: [] }) } as Response)
+    const { container } = render(<App />)
+    await screen.findByText("No projects")
+    expect(container.querySelector(".video-studio")?.getAttribute("data-timeline-hidden")).toBe("true")
+    expect(container.querySelector(".dock-timeline")).toBeNull()
+    fireEvent.click(screen.getByRole("button", { name: "Select project" }))
+    expect(screen.getByRole("button", { name: "Upload video" })).toBeTruthy()
+  })
+
   it("shares one dock between panels and preserves search when the timeline is hidden", async () => {
     const node = await openWorkspace()
     const search = screen.getByRole("searchbox", { name: "Search video" })
@@ -664,6 +674,22 @@ describe("workspace interactions", () => {
     expect(screen.getByLabelText("Source video")).toBe(node)
     expect(node.currentTime).toBe(4)
     expect(fetch).toHaveBeenCalledWith("/api/videos/test", expect.objectContaining({ method: "PATCH", body: JSON.stringify({ project_name: "Desert study" }) }))
+  })
+  it("requires confirmation before deleting and clears the workspace after the last project is removed", async () => {
+    await openWorkspace()
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true)
+    const originalFetch = vi.mocked(fetch).getMockImplementation()!
+    vi.mocked(fetch).mockImplementation(async (url, options) => options?.method === "DELETE"
+      ? { ok: true } as Response : originalFetch(url, options))
+    fireEvent.click(screen.getByRole("button", { name: "Select project" }))
+    const remove = screen.getByRole("button", { name: "Delete Trailer" })
+    fireEvent.click(remove)
+    expect(fetch).not.toHaveBeenCalledWith("/api/videos/test", { method: "DELETE" })
+    fireEvent.click(remove)
+    await screen.findByText("No projects")
+    expect(screen.queryByLabelText("Source video")).toBeNull()
+    expect(fetch).toHaveBeenCalledWith("/api/videos/test", { method: "DELETE" })
+    expect(confirm).toHaveBeenCalledTimes(2)
   })
   it("keeps the name editor open and reports a failed save", async () => {
     await openWorkspace()

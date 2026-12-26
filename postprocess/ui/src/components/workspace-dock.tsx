@@ -35,7 +35,7 @@ export function WorkspaceDock({ panel, onClose, header, timeline, children, join
         role="region" aria-label={displayed === "scenes" ? "Scene inspector" : displayed === "characters" ? "Characters" : "Analysis panel"}>
         {displayed && children(displayed)}
       </div>
-      <div className="dock-timeline" inert={!timelineVisible} aria-hidden={!timelineVisible}>{timeline}</div>
+      {timeline && <div className="dock-timeline" inert={!timelineVisible} aria-hidden={!timelineVisible}>{timeline}</div>}
       {expanded && <Button size="icon-sm" variant="ghost" className="dock-collapse" aria-label="Collapse timeline panel" onClick={onClose}><ChevronDown /></Button>}
     </div>
   </div>
