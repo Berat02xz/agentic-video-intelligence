@@ -14,6 +14,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import RLock
 
+from preprocessing.device import ENV_VAR
+
 LOGGER = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 STATUS_FILE = "ingestion.json"
@@ -29,14 +31,33 @@ LABELS = {"queued": "Waiting to start", "inspection": "Inspecting video", "scene
 FACE_PREVIEW_LIMIT = 24
 
 
+def project_env_values() -> dict:
+    from dotenv import dotenv_values
+
+    return dotenv_values(PROJECT_ROOT / ".env", interpolate=False) or {}
+
+
 def analysis_environment() -> dict:
     """Workspace actions use their own project's settings instead of unrelated parent keys."""
-    from dotenv import dotenv_values
     environment = os.environ.copy()
-    values = dotenv_values(PROJECT_ROOT / ".env", interpolate=False)
+    values = project_env_values()
     for name in ("OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL"):
         if values.get(name) is not None:
             environment[name] = values[name]
+    return environment
+
+
+def ingestion_device_preference() -> str:
+    """Resolve preprocessing device from the project .env, then the process environment."""
+    value = (project_env_values().get(ENV_VAR) or os.environ.get(ENV_VAR, "auto")).strip().lower()
+    return value if value in {"auto", "cuda", "cpu"} else "auto"
+
+
+def preprocessing_environment() -> dict:
+    """Child preprocessing CLIs inherit project ingestion settings from .env."""
+    environment = os.environ.copy()
+    preference = ingestion_device_preference()
+    environment[ENV_VAR] = preference
     return environment
 
 
@@ -309,6 +330,8 @@ class ProcessingJobs:
         # Arguments are fixed server-side and passed without a shell. Raw logs stay local.
         with (folder / "ingestion.log").open("a", encoding="utf-8") as log:
             environment = None
+            if "preprocessing.process_video" in command:
+                environment = preprocessing_environment()
             if "process.analyze_frames" in command:
                 from openai import OpenAI, APIStatusError, APIConnectionError
                 from process.openai_client import api_error
@@ -365,8 +388,12 @@ class ProcessingJobs:
                 command = [sys.executable, "-u", "-m", "process.analyze_frames", str(folder),
                            "--data-dir", str(self.data_dir), "--mode", "immediate", "--service-tier", tier]
             else:
-                command = [sys.executable, "-u", "-m", "preprocessing.process_video", str(source),
-                           "--output-dir", str(self.data_dir), "--stage", stage]
+                ingestion_device = ingestion_device_preference()
+                command = [
+                    sys.executable, "-u", "-m", "preprocessing.process_video", str(source),
+                    "--output-dir", str(self.data_dir), "--stage", stage,
+                    "--device", ingestion_device,
+                ]
             code = self.runner(command, folder, progress)
             if code not in ({0, 2} if stage == "analysis" else {0}):
                 raise RuntimeError("The selected stage could not finish.")

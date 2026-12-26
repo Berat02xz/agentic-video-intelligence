@@ -7,7 +7,22 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
-from postprocess.ingestion import ProcessingJobs, Progress, analysis_environment, public_status, write_status
+from postprocess.ingestion import (
+    ProcessingJobs,
+    Progress,
+    analysis_environment,
+    ingestion_device_preference,
+    preprocessing_environment,
+    public_status,
+    write_status,
+)
+
+
+def preprocess_stage_from_command(command):
+    if "process.analyze_frames" in command:
+        return "analysis"
+    index = command.index("--stage")
+    return command[index + 1]
 
 
 def complete_stage(folder, stage, analysis_status="completed"):
@@ -138,6 +153,37 @@ class IngestionTests(unittest.TestCase):
             self.assertEqual(environment["OPENAI_MODEL"], "project-model")
             self.assertEqual(os.environ["OPENAI_API_KEY"], "inherited-key")
 
+    def test_worker_reads_ingestion_device_from_project_env(self):
+        (self.root / ".env").write_text("INGESTION_DEVICE=cpu\n", encoding="utf-8")
+        with patch("postprocess.ingestion.PROJECT_ROOT", self.root), patch.dict(os.environ, {"INGESTION_DEVICE": "cuda"}, clear=False):
+            self.assertEqual(ingestion_device_preference(), "cpu")
+            self.assertEqual(preprocessing_environment()["INGESTION_DEVICE"], "cpu")
+
+    def test_worker_passes_project_device_to_preprocessing_subprocess(self):
+        (self.root / ".env").write_text("INGESTION_DEVICE=cpu\n", encoding="utf-8")
+        captured = {}
+
+        class FakePopen:
+            def __init__(self, command, **kwargs):
+                captured["env"] = kwargs.get("env")
+                self.stdout = iter([])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def wait(self):
+                return 0
+
+        command = ["python", "-m", "preprocessing.process_video", str(self.source), "--stage", "scenes"]
+        with patch("postprocess.ingestion.PROJECT_ROOT", self.root), patch(
+            "postprocess.ingestion.subprocess.Popen", FakePopen
+        ):
+            ProcessingJobs.run_command(command, self.folder, Progress(self.folder, {"status": "running"}))
+        self.assertEqual(captured["env"]["INGESTION_DEVICE"], "cpu")
+
     def test_expired_key_stops_before_preparing_or_sending_frames_and_reports_the_reason(self):
         from openai import APIStatusError
         state = {"status": "running", "phase": "analysis", "stage": "analysis"}
@@ -160,7 +206,7 @@ class IngestionTests(unittest.TestCase):
         def runner(command, folder, progress):
             calls.append(command)
             entered.set(); release.wait(3)
-            complete_stage(folder, command[-1])
+            complete_stage(folder, preprocess_stage_from_command(command))
             return 0
         manager = ProcessingJobs(self.root, runner)
         try:
@@ -173,7 +219,9 @@ class IngestionTests(unittest.TestCase):
             release.set(); manager.close()
         self.assertEqual(len(calls), 1)
         self.assertIn("preprocessing.process_video", calls[0])
-        self.assertEqual(calls[0][-2:], ["--stage", "scenes"])
+        self.assertIn("--stage", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--stage") + 1], "scenes")
+        self.assertIn("--device", calls[0])
         self.assertEqual(public_status(self.folder)["status"], "waiting")
         self.assertEqual(public_status(self.folder)["next_stage"], "transcription")
         self.assertEqual(public_status(self.folder)["progress"], 1)
@@ -191,7 +239,7 @@ class IngestionTests(unittest.TestCase):
         calls = []
         def runner(command, folder, progress):
             calls.append(command)
-            stage = "analysis" if "process.analyze_frames" in command else command[-1]
+            stage = preprocess_stage_from_command(command)
             complete_stage(folder, stage)
             return 0
         manager = ProcessingJobs(self.root, runner)

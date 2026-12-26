@@ -1,4 +1,8 @@
-# Scene detection, CPU face matching, video decoding, speech recognition, and FFmpeg.
+# Scene detection, face matching, video decoding, speech recognition, and FFmpeg.
+# Default install is CPU-friendly (CI, laptops without CUDA). For GPU ingestion see README:
+# pip install torch --index-url https://download.pytorch.org/whl/cu124
+# pip uninstall -y onnxruntime && pip install onnxruntime-gpu==1.31.0
+# Set INGESTION_DEVICE=auto (default) or --device auto on the CLI.
 scenedetect==0.7.1
 opencv-python==4.13.0.92
 numpy==2.5.4
