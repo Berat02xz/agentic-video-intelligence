@@ -123,7 +123,7 @@ class FaceModels:
         import onnxruntime as ort
 
         self.device_preference = device
-        self.device, _fallback = resolve_ingestion_device(device)
+        self.device, _fallback = resolve_ingestion_device(device, backend="faces")
         providers = onnx_execution_providers(self.device)
         paths = download_models()
         options = ort.SessionOptions()

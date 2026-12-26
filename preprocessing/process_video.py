@@ -53,9 +53,6 @@ def process_video(
         raise ValueError("Minimum scene duration must be a positive finite number.")
     device = default_device_preference() if device is None else device
     validate_device_preference(device)
-    resolved_device, auto_fallback = resolve_ingestion_device(device)
-    if auto_fallback:
-        log_cuda_fallback_once(device)
     validate_vad_threshold(vad_threshold)
     if stage not in {"all", "scenes", "transcription", "faces"}:
         raise ValueError("Unknown preprocessing stage.")
@@ -172,10 +169,15 @@ def process_video(
                 LOGGER.info("[4/7] Detecting faces and matching anonymous characters")
                 # Face processing has its own per-frame checkpoint; interrupted runs reuse it.
                 manifest["current_stage"] = "faces"
+                face_device = None
+                if not skip_faces:
+                    face_device, fallback = resolve_ingestion_device(device, backend="faces")
+                    if fallback:
+                        log_cuda_fallback_once(device)
                 face_stage_settings = {
                     **asdict(face_settings),
                     "device_preference": device,
-                    "device": resolved_device,
+                    "device": face_device,
                 }
                 manifest["stages"]["faces"] = {"status": "running", "settings": face_stage_settings}
                 save_json(manifest_path, manifest)
@@ -191,9 +193,9 @@ def process_video(
                     manifest["stages"]["faces"].update(
                         status="completed", result_path="characters.json",
                         duration_seconds=round(time.monotonic() - started, 3),
-                        device=resolved_device,
+                        device=face_device,
                     )
-                    LOGGER.info("Completed faces in %.1f seconds on %s", time.monotonic() - started, resolved_device)
+                    LOGGER.info("Completed faces in %.1f seconds on %s", time.monotonic() - started, face_device)
                 attach_faces(scene_result["scenes"], face_result)
                 save_json(folder / "scenes.json", scene_result)
                 save_json(manifest_path, manifest)
@@ -221,6 +223,9 @@ def process_video(
                 manifest["stages"]["transcription"] = {"status": "skipped", "reason": reason}
                 LOGGER.info("Skipping transcription: %s", reason)
             else:
+                resolved_device, fallback = resolve_ingestion_device(device, backend="whisper")
+                if fallback:
+                    log_cuda_fallback_once(device)
                 def prepare_transcript():
                     result = transcribe_audio(folder / "audio.wav", model_name, device, language,
                                               vad_filter, vad_threshold)

@@ -44,7 +44,7 @@ def transcribe_audio(
     validate_vad_threshold(vad_threshold)
     from faster_whisper import WhisperModel
 
-    resolved, _fallback = resolve_ingestion_device(device)
+    resolved, _fallback = resolve_ingestion_device(device, backend="whisper")
     compute_type = whisper_compute_type(resolved)
     vad_parameters = {"threshold": vad_threshold} if vad_filter else None
     LOGGER.info("Loading Whisper model '%s' on %s (%s)", model_name, resolved, compute_type)

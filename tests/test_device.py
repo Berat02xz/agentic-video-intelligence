@@ -37,6 +37,21 @@ class DeviceResolutionTests(unittest.TestCase):
             device, fallback = resolve_ingestion_device("auto")
         self.assertEqual((device, fallback), ("cpu", True))
 
+    def test_backends_resolve_independently(self):
+        with patch("preprocessing.device.ctranslate_cuda_device_count", return_value=0), patch(
+            "preprocessing.device.onnx_cuda_usable", return_value=True
+        ):
+            self.assertEqual(resolve_ingestion_device("auto", backend="whisper"), ("cpu", True))
+            self.assertEqual(resolve_ingestion_device("auto", backend="faces"), ("cuda", False))
+
+    def test_whisper_falls_back_if_no_supported_cuda_compute_type(self):
+        with patch("preprocessing.device.ctranslate_cuda_device_count", return_value=1), patch(
+            "preprocessing.device.whisper_supported_cuda_compute_types", return_value=set()
+        ):
+            self.assertEqual(resolve_ingestion_device("auto", backend="whisper"), ("cpu", True))
+            with self.assertRaisesRegex(ValueError, "usable GPU"):
+                resolve_ingestion_device("cuda", backend="whisper")
+
     def test_forced_cpu_never_falls_back(self):
         with patch("preprocessing.device.cuda_runtime_available", return_value=True):
             device, fallback = resolve_ingestion_device("cpu")

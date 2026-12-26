@@ -108,9 +108,24 @@ npm --prefix postprocess/ui run build
 
 Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Set `OPENAI_API_KEY` in `.env` for scene analysis and agentic search (browsing saved results works offline without a key).
 
+### macOS setup
+
+On Apple Silicon and Intel Macs, local transcription and face matching run on the CPU; CUDA and Apple GPU acceleration are not required. Use Python 3.11 or 3.12:
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+npm --prefix postprocess/ui ci
+npm --prefix postprocess/ui run build
+python -m postprocess.serve
+```
+
+The default `INGESTION_DEVICE=auto` selects CPU on Macs. Set `INGESTION_DEVICE=cpu` in `.env` to explicitly force CPU. The first transcription and face detection runs download model files.
+
 ### GPU (CUDA) ingestion
 
-By default, local ingestion uses **`--device auto`** (or `INGESTION_DEVICE=auto`): transcription and face matching run on **CUDA when available**, otherwise on CPU with a single log line—no crash.
+By default, local ingestion uses **`--device auto`** (or `INGESTION_DEVICE=auto`): each stage selects **CUDA when its backend supports it**, otherwise CPU.
 
 | Stage | GPU stack | Notes |
 | --- | --- | --- |

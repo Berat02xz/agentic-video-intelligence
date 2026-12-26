@@ -50,7 +50,7 @@ def ctranslate_cuda_device_count() -> int:
         import ctranslate2
 
         return int(ctranslate2.get_cuda_device_count())
-    except (ImportError, AttributeError, OSError, TypeError):
+    except (ImportError, AttributeError, OSError, TypeError, RuntimeError):
         return 0
 
 
@@ -60,13 +60,6 @@ def onnx_cuda_usable() -> bool:
         return False
     if ctranslate_cuda_device_count() > 0:
         return True
-    try:
-        import onnxruntime as ort
-
-        if hasattr(ort, "get_device"):
-            return str(ort.get_device()).upper() == "GPU"
-    except Exception:
-        return False
     return False
 
 
@@ -76,19 +69,25 @@ def cuda_runtime_available() -> bool:
     return onnx_cuda_usable()
 
 
-def resolve_ingestion_device(preference: str) -> tuple[ResolvedDevice, bool]:
+def resolve_ingestion_device(preference: str, backend: str | None = None) -> tuple[ResolvedDevice, bool]:
     """Return the runtime device and whether auto mode fell back from CUDA to CPU."""
     validate_device_preference(preference)
     if preference == "cpu":
         return "cpu", False
+    if backend == "whisper":
+        available = ctranslate_cuda_device_count() > 0 and bool(whisper_supported_cuda_compute_types())
+    elif backend == "faces":
+        available = onnx_cuda_usable()
+    else:
+        available = cuda_runtime_available()
     if preference == "cuda":
-        if not cuda_runtime_available():
+        if not available:
             raise ValueError(
                 "CUDA was requested but no usable GPU was detected. Install a CUDA-enabled PyTorch wheel "
                 "and onnxruntime-gpu (see README), or use --device cpu / INGESTION_DEVICE=cpu."
             )
         return "cuda", False
-    if cuda_runtime_available():
+    if available:
         return "cuda", False
     return "cpu", True
 
